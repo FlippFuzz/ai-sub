@@ -176,8 +176,8 @@ Pass `--nfo true` (or set `coordinator.nfo: true` in `server.yaml`) to generate 
 ai-sub --nfo true "video.mp4"
 ```
 
-- **Standalone & local files:** Outputs `<video_stem>.nfo` without a `<title>` tag.
-- **Server YouTube videos:** Outputs `<uploader>/v/<video_id>/.int/<full_shortcode>/<video_id>.nfo` with `<title>` populated from the original YouTube video title.
+- **Standalone & local files:** Outputs `<video_stem>.nfo` without `<title>` or `<thumb>` tags.
+- **Server YouTube videos:** Outputs `<uploader>/v/<video_id>/.int/<full_shortcode>/<video_id>.nfo` with `<title>` populated from the original YouTube video title and `<thumb>` resolved to the highest-resolution available JPEG thumbnail URL (`maxresdefault.jpg` → `sddefault.jpg` → `hqdefault.jpg`).
 
 ---
 

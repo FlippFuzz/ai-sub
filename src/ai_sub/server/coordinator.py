@@ -925,7 +925,14 @@ class ComboRunnersCoordinator:
                 video_id=pipe.video_id,
             ):
                 generated_srts = await asyncio.to_thread(pipe.finalize, allow_partial=True)
-                nfo_file = await asyncio.to_thread(write_nfo, pipe) if self.settings.coordinator.nfo else None
+                nfo_proxy = (
+                    str(self.settings.sources.youtube.proxy).rstrip("/")
+                    if self.settings.sources.youtube.proxy
+                    else None
+                )
+                nfo_file = (
+                    await asyncio.to_thread(write_nfo, pipe, proxy=nfo_proxy) if self.settings.coordinator.nfo else None
+                )
 
             yaml_files = list(pipe.job_dir.glob("*.yaml"))
             meta_file = pipe.job_dir / "video_meta.json"

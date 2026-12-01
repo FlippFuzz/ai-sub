@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import math
 import re
+import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import logfire
+from httpx2 import Client
 
 from ai_sub.config import atomic_write_text
 from ai_sub.jobs.job_base import EncodingMode, parse_timestamp_string_ms
@@ -20,6 +22,8 @@ if TYPE_CHECKING:
 
 _MD_ESCAPE_RE = re.compile(r"([\\*_`\[\]<>~])")
 _XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
+_YT_THUMBNAIL_CANDIDATES = ("maxresdefault.jpg", "sddefault.jpg")
+_YT_THUMBNAIL_FALLBACK = "hqdefault.jpg"
 
 
 def _sanitize_xml(text: str) -> str:
@@ -152,6 +156,40 @@ def _format_encoding_label(encoding: EncodingMode, fps: float | None, fallback_t
     return f"reencoded{suffix}"
 
 
+def _resolve_youtube_thumbnail_url(video_id: str, proxy: str | None = None) -> str:
+    """Probes YouTube static thumbnail endpoints and returns the highest-resolution available JPEG URL.
+
+    Checks ``maxresdefault.jpg`` then ``sddefault.jpg`` via HTTP HEAD, falling back
+    unconditionally to ``hqdefault.jpg`` if higher resolutions return non-200 or probing fails.
+
+    Args:
+        video_id: 11-character YouTube video identifier.
+        proxy: Optional HTTP/HTTPS proxy URL for the probe request. Defaults to None.
+
+    Returns:
+        str: Resolved JPEG thumbnail URL on ``i.ytimg.com``.
+    """
+    encoded_vid = urllib.parse.quote(video_id, safe="")
+    base_url = f"https://i.ytimg.com/vi/{encoded_vid}"
+    fallback_url = f"{base_url}/{_YT_THUMBNAIL_FALLBACK}"
+    clean_proxy = proxy.strip() or None if proxy else None
+
+    try:
+        with Client(timeout=10.0, follow_redirects=True, proxy=clean_proxy) as client:
+            for variant in _YT_THUMBNAIL_CANDIDATES:
+                candidate_url = f"{base_url}/{variant}"
+                resp = client.head(candidate_url)
+                if resp.status_code == 200:
+                    return candidate_url
+    except Exception as e:
+        logfire.warning(
+            f"Failed to probe high-res YouTube thumbnail for '{video_id}': {e}. "
+            f"Falling back to {_YT_THUMBNAIL_FALLBACK}."
+        )
+
+    return fallback_url
+
+
 def _build_nfo_plot(summary: SummaryAiResponse, processing_details: str | None = None) -> str:
     """Formats all global summary sections and optional processing details into a Markdown Jellyfin `<plot>`.
 
@@ -243,6 +281,7 @@ def _build_nfo_xml(
     summary: SummaryAiResponse,
     title: str | None = None,
     processing_details: str | None = None,
+    thumbnail_url: str | None = None,
 ) -> str:
     """Builds a Jellyfin-compatible Movie NFO XML string from a global summary response.
 
@@ -250,6 +289,7 @@ def _build_nfo_xml(
         summary: Phase 1 global video summary containing plot and chapter timeline.
         title: Optional video title to expose in `<title>`. Omitted when None.
         processing_details: Optional Markdown processing details appended to `<plot>`. Defaults to None.
+        thumbnail_url: Optional remote artwork URL to expose in `<thumb>`. Omitted when None.
 
     Returns:
         str: Formatted UTF-8 XML document string.
@@ -264,6 +304,10 @@ def _build_nfo_xml(
         if clean_plot := _sanitize_xml(plot_text).strip():
             plot_el = ET.SubElement(root, "plot")
             plot_el.text = clean_plot
+
+    if thumbnail_url and (clean_thumb := _sanitize_xml(thumbnail_url).strip()):
+        thumb_el = ET.SubElement(root, "thumb")
+        thumb_el.text = clean_thumb
 
     chapter_entries: list[tuple[str, int]] = []
     prev_start_s: int | None = None
@@ -381,6 +425,7 @@ def write_nfo(
     pipeline: Pipeline,
     output_dir: Path | None = None,
     filename_stem: str | None = None,
+    proxy: str | None = None,
 ) -> Path | None:
     """Writes a Jellyfin-compatible .nfo metadata file from the Phase 1 global summary.
 
@@ -388,6 +433,7 @@ def write_nfo(
         pipeline: Pipeline instance holding summary and segment processing states.
         output_dir: Destination directory for the .nfo file. Defaults to pipeline.job_dir.
         filename_stem: Base filename stem for the .nfo output. Defaults to pipeline.filename_stem.
+        proxy: Optional HTTP/HTTPS proxy URL for probing YouTube thumbnails. Defaults to None.
 
     Returns:
         Path | None: Path to the written .nfo file, or None if summary data is unavailable.
@@ -400,10 +446,16 @@ def write_nfo(
     stem = filename_stem if filename_stem is not None else pipeline.filename_stem
     nfo_path = target_dir / f"{stem}.nfo"
 
+    is_youtube = pipeline.source_type == "youtube"
+    thumbnail_url = (
+        _resolve_youtube_thumbnail_url(pipeline.video_id, proxy=proxy) if is_youtube and pipeline.video_id else None
+    )
+
     xml_content = _build_nfo_xml(
         summary=pipeline.summary.response,
-        title=pipeline.title if pipeline.source_type == "youtube" else None,
+        title=pipeline.title if is_youtube else None,
         processing_details=_build_nfo_processing_details(pipeline),
+        thumbnail_url=thumbnail_url,
     )
     atomic_write_text(nfo_path, xml_content)
     return nfo_path
