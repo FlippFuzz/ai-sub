@@ -624,27 +624,45 @@ class ComboRunnersCoordinator:
             fail_span.set_attribute("result", task.status.value)
             return True
 
-    @staticmethod
-    def _prepare_probe_context(runner: ComboRunner, task: ServerTask) -> _ProbeContext | None:
-        """Captures off-lock probe spec, task instance, claim generation, and stage tier while refreshing heartbeat.
+    async def _fail_or_prepare_probe_locked(
+        self,
+        runner: ComboRunner,
+        task: ServerTask,
+        worker_id: str,
+        reason: str,
+        error_message: str | None,
+        is_retryable: bool = False,
+    ) -> _ProbeContext | None:
+        """Records failure under lock, or prepares an off-lock fallback probe context if needed.
 
         Args:
             runner: Owning ComboRunner instance.
             task: Claimed ServerTask instance.
+            worker_id: Worker reporting the failure.
+            reason: Error code or exception description.
+            error_message: Optional error details.
+            is_retryable: Whether failure is retryable and exempt from attempt counting. Defaults to False.
 
         Returns:
-            _ProbeContext | None: (probe_spec, task, claim_generation, current_tier) if probing is needed, else None.
+            _ProbeContext | None: Context for off-lock fallback probing, or None if already handled under lock.
         """
-        if runner.pipeline is None:
-            return None
-        probe_spec = runner.pipeline.get_fallback_probe_spec(task.task_type, task.segment_index)
-        if probe_spec is None:
-            return None
-        stage_state = runner.pipeline.get_stage_media_state(task.task_type, task.segment_index)
-        expected_tier = stage_state.fallback_tier if stage_state is not None else None
-        # Refresh heartbeat so the lease sweeper does not reclaim the task while probing off-lock
-        task.last_heartbeat = time()
-        return probe_spec, task, task.claim_generation, expected_tier
+        if not is_retryable and runner.pipeline is not None:
+            probe_spec = runner.pipeline.get_fallback_probe_spec(task.task_type, task.segment_index)
+            if probe_spec is not None:
+                stage_state = runner.pipeline.get_stage_media_state(task.task_type, task.segment_index)
+                expected_tier = stage_state.fallback_tier if stage_state is not None else None
+                # Refresh heartbeat so the lease sweeper does not reclaim the task while probing off-lock
+                task.last_heartbeat = time()
+                return probe_spec, task, task.claim_generation, expected_tier
+
+        await self._fail_task_locked(
+            task=task,
+            worker_id=worker_id,
+            reason=reason,
+            error_message=error_message,
+            is_retryable=is_retryable,
+        )
+        return None
 
     async def _finish_failure_with_probe(
         self,
@@ -753,14 +771,14 @@ class ComboRunnersCoordinator:
                     comp_span.set_attribute("error", str(val_err))
                     val_error_detail = str(val_err)
                     val_error_msg = f"Server validation error: {val_error_detail}"
-                    if (probe_ctx := self._prepare_probe_context(runner, task)) is None:
-                        await self._fail_task_locked(
-                            task=task,
-                            worker_id=worker_id,
-                            reason="EXECUTION_ERROR",
-                            error_message=val_error_msg,
-                            is_retryable=False,
-                        )
+                    probe_ctx = await self._fail_or_prepare_probe_locked(
+                        runner,
+                        task,
+                        worker_id,
+                        reason="EXECUTION_ERROR",
+                        error_message=val_error_msg,
+                    )
+                    if probe_ctx is None:
                         return False, val_error_detail
                 else:
                     self._log_activity(
@@ -815,14 +833,16 @@ class ComboRunnersCoordinator:
                 return False
 
             runner, task = claimed
-            if is_retryable or (probe_ctx := self._prepare_probe_context(runner, task)) is None:
-                return await self._fail_task_locked(
-                    task=task,
-                    worker_id=worker_id,
-                    reason=reason,
-                    error_message=error_message,
-                    is_retryable=is_retryable,
-                )
+            probe_ctx = await self._fail_or_prepare_probe_locked(
+                runner,
+                task,
+                worker_id,
+                reason=reason,
+                error_message=error_message,
+                is_retryable=is_retryable,
+            )
+            if probe_ctx is None:
+                return True
 
         return await self._finish_failure_with_probe(
             task_id=task_id,

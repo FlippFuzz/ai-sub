@@ -15,7 +15,6 @@ import yaml
 from pydantic import (
     BaseModel,
     BeforeValidator,
-    ConfigDict,
     Field,
     NonNegativeFloat,
     NonNegativeInt,
@@ -312,8 +311,6 @@ class WorkerContext:
 class BaseJob(BaseModel):
     """Base class for all pipeline execution tasks."""
 
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
     name: str = Field(
         description="Unique name identifier for this job (e.g., 'part_001' or 'summary').",
     )
@@ -347,6 +344,10 @@ class AiJob(BaseJob):
     fps: NonNegativeFloat | None = Field(
         default=None,
         description="Active media framerate in FPS (0.0 for audio-only), or None if not yet probed.",
+    )
+    base_fps: NonNegativeFloat | None = Field(
+        default=None,
+        description="Initial tier-0 keyframe/base FPS preserved across fallback steps.",
     )
     encoding: EncodingMode = Field(
         default="raw",

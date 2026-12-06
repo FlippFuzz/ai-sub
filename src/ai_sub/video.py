@@ -17,7 +17,7 @@ from typing import Literal
 import logfire
 import static_ffmpeg
 
-from ai_sub.config import atomic_write_text
+from ai_sub.config import atomic_write_text, load_json_dict
 
 _FFMPEG_INITIALIZED: bool = False
 _FFMPEG_PATH: str = "ffmpeg"
@@ -634,13 +634,8 @@ def _segments_match_split_duration(
         bool: True if existing segments match the split configuration.
     """
     if split_meta_path.is_file():
-        try:
-            meta = json.loads(split_meta_path.read_text(encoding="utf-8"))
-            if isinstance(meta, dict) and meta.get("split_duration_s") == split_duration_s:
-                return True
-            return False
-        except Exception:
-            return False
+        meta = load_json_dict(split_meta_path)
+        return bool(meta is not None and meta.get("split_duration_s") == split_duration_s)
 
     split_ms = split_duration_s * 1000
     if len(durations_ms) > 1:
@@ -667,7 +662,7 @@ async def split_video(
     """Splits an input video into uniform segments using FFmpeg stream copying.
 
     Skips splitting if valid segments matching 'part_%03d_<media_tag>', split duration, and total
-    duration already exist, and drops any confirmed empty or zero-duration trailing stub segments
+    duration already exist, and drops any confirmed empty or unprobeable trailing stub segments
     emitted at EOF after verifying remaining timeline coverage.
 
     Args:
@@ -757,7 +752,13 @@ async def split_video(
     dropped_trailing = False
     while segments:
         tail = segments[-1]
-        tail_ms = 0 if tail.stat().st_size == 0 else await get_video_duration_ms(tail)
+        if tail.stat().st_size == 0:
+            tail_ms = 0
+        else:
+            try:
+                tail_ms = await get_video_duration_ms(tail)
+            except RuntimeError:
+                tail_ms = 0
         if tail_ms > 0:
             break
         logfire.warning(f"Dropping empty/zero-duration trailing segment: {tail.name}")
@@ -790,7 +791,6 @@ async def reencode_video(
     bitrate: int,
     encoder: str,
     duration_tolerance_ms: int = 100,
-    keyframe_only: bool = False,
 ) -> float:
     """Compresses a video segment or full video using low framerates, keyframes, or audio-only extraction.
 
@@ -804,7 +804,6 @@ async def reencode_video(
         bitrate: Target video bitrate in bytes per second.
         encoder: Encoder codec to employ.
         duration_tolerance_ms: Allowed duration variance in milliseconds.
-        keyframe_only: Whether to decode only keyframes from the input video.
 
     Returns:
         float: Effective output framerate in FPS (0.0 for audio-only).
@@ -850,14 +849,13 @@ async def reencode_video(
         ]
     else:
         video_bits_per_sec = bitrate * 8
-        decode_keyframes = keyframe_only or fps == "keyframes"
-        input_args = ["-skip_frame", "nokey"] if decode_keyframes else []
-
         if fps == "keyframes":
+            input_args = ["-skip_frame", "nokey"]
             vf_filter = f"scale=-2:{height}"
             video_rate_args = [await _get_vfr_flag(), "vfr"]
         else:
-            vf_filter = f"scale=-2:{height},fps={fps}" if decode_keyframes else f"fps={fps},scale=-2:{height}"
+            input_args = []
+            vf_filter = f"fps={fps},scale=-2:{height}"
             video_rate_args = ["-g", str(max(1, int(fps * 10)))]
 
         cmd = [

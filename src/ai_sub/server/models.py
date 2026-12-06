@@ -8,7 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 from ai_sub.config import RetrySettings
 from ai_sub.pipeline import Pipeline
@@ -26,8 +26,6 @@ class TaskStatus(str, Enum):
 
 class ServerTask(BaseModel):
     """Tracks worker lease state and routing metadata for an active pipeline task."""
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     task_id: str = Field(description="Unique task identifier across all pipelines.")
     task_type: TaskType = Field(description="Type of task (summary, subtitles, or lyrics).")

@@ -8,6 +8,23 @@ from typing import Any
 from ai_sub.config import SearchSettings
 from ai_sub.search.search_base import BaseHttpSearchProvider, WebSearchResult, normalize_query
 
+_DEFAULT_SEARCH_PURPOSE = "Search the web for factual information, background context, or media metadata"
+_DEFAULT_FETCH_PURPOSE = "Fetch and extract full web page content in Markdown format"
+
+
+def _clean_purpose(purpose: str | None, default: str) -> str:
+    """Normalizes a Tinyfish purpose string, falling back to default when blank.
+
+    Args:
+        purpose: Optional caller-provided purpose statement.
+        default: Non-empty fallback purpose statement.
+
+    Returns:
+        str: Trimmed non-empty purpose string.
+    """
+    cleaned = purpose.strip() if isinstance(purpose, str) else ""
+    return cleaned or default
+
 
 class TinyfishSearchProvider(BaseHttpSearchProvider):
     """Encapsulates Tinyfish Search and Fetch operations using the shared HTTP search base."""
@@ -45,7 +62,7 @@ class TinyfishSearchProvider(BaseHttpSearchProvider):
     async def search_single(
         self,
         query: str,
-        purpose: str = "Search the web for factual information, background context, or media metadata",
+        purpose: str = _DEFAULT_SEARCH_PURPOSE,
         language: str | None = None,
     ) -> list[WebSearchResult]:
         """Performs a single search query returning normalized search results.
@@ -58,9 +75,11 @@ class TinyfishSearchProvider(BaseHttpSearchProvider):
         Returns:
             list[WebSearchResult]: Formatted search result items containing title, url, and content.
         """
-        params: dict[str, str] = {"query": query, "purpose": purpose}
-        if language:
-            params["language"] = language
+        clean_purpose = _clean_purpose(purpose, _DEFAULT_SEARCH_PURPOSE)
+        clean_lang = language.strip() if language else ""
+        params: dict[str, str] = {"query": query, "purpose": clean_purpose}
+        if clean_lang:
+            params["language"] = clean_lang
 
         async def _fetch() -> list[WebSearchResult]:
             response = await self._request("GET", "https://api.search.tinyfish.ai", params=params)
@@ -71,18 +90,18 @@ class TinyfishSearchProvider(BaseHttpSearchProvider):
             )
 
         return await self._cached_search(
-            cache_key=f"search:{normalize_query(query)}:{purpose}:{language}",
+            cache_key=f"search:{normalize_query(query)}:{clean_purpose}:{clean_lang or None}",
             span_template="tinyfish_search: {query=}",
             fetcher=_fetch,
             query=query,
-            purpose=purpose,
-            language=language or "auto",
+            purpose=clean_purpose,
+            language=clean_lang or "auto",
         )
 
     async def tinyfish_search_multi(
         self,
         queries: list[str],
-        purpose: str = "Search the web for factual information, background context, or media metadata",
+        purpose: str = _DEFAULT_SEARCH_PURPOSE,
         language: str | None = None,
     ) -> list[dict[str, Any]]:
         """Execute up to 5 web search queries simultaneously in a single turn using Tinyfish Search API.
@@ -98,16 +117,17 @@ class TinyfishSearchProvider(BaseHttpSearchProvider):
         Returns:
             list[dict[str, Any]]: List of search results grouped by their originating queries.
         """
+        clean_purpose = _clean_purpose(purpose, _DEFAULT_SEARCH_PURPOSE)
         return await self._gather_multi_search(
             queries=queries,
-            search_fn=lambda q: self.search_single(query=q, purpose=purpose, language=language),
+            search_fn=lambda q: self.search_single(query=q, purpose=clean_purpose, language=language),
             max_queries=5,
         )
 
     async def tinyfish_fetch(
         self,
         urls: list[str],
-        purpose: str = "Fetch and extract full web page content in Markdown format",
+        purpose: str = _DEFAULT_FETCH_PURPOSE,
     ) -> list[dict[str, Any]]:
         """Fetch full extracted page content (Markdown) from specific URLs using the Tinyfish Fetch API.
 
@@ -136,7 +156,8 @@ class TinyfishSearchProvider(BaseHttpSearchProvider):
         if not valid_urls:
             return []
 
-        payload = {"urls": valid_urls, "purpose": purpose, "format": "markdown"}
+        clean_purpose = _clean_purpose(purpose, _DEFAULT_FETCH_PURPOSE)
+        payload = {"urls": valid_urls, "purpose": clean_purpose, "format": "markdown"}
 
         async def _fetch() -> list[dict[str, Any]]:
             response = await self._request("POST", "https://api.fetch.tinyfish.ai", json=payload)
@@ -155,9 +176,9 @@ class TinyfishSearchProvider(BaseHttpSearchProvider):
             ]
 
         return await self._cached_search(
-            cache_key=f"fetch:{','.join(sorted(valid_urls))}:{purpose}",
+            cache_key=f"fetch:{','.join(sorted(valid_urls))}:{clean_purpose}",
             span_template="tinyfish_fetch: {urls=}",
             fetcher=_fetch,
             urls=valid_urls,
-            purpose=purpose,
+            purpose=clean_purpose,
         )

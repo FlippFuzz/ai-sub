@@ -372,7 +372,7 @@ def _build_nfo_processing_details(pipeline: Pipeline) -> str:
     other_counts: dict[str, int] = {}
     for seg in pipeline.segments:
         if seg.fallback_tier > 0:
-            stem = seg.raw_path.stem.removesuffix(f"_{pipeline.media_tag}")
+            stem = pipeline.segment_stem(seg)
             window = _format_time_range(seg.offset_ms, seg.offset_ms + seg.duration_ms)
             desc = _format_encoding_label(seg.encoding, seg.fps, seg.fallback_tier)
             lines.append(f"  - {_escape_md(stem)} ({window}): {_escape_md(desc)}")
@@ -393,7 +393,7 @@ def _build_nfo_processing_details(pipeline: Pipeline) -> str:
     failure_lines: list[str] = []
     in_progress_lines: list[str] = []
     for seg in pipeline.segments:
-        stem = seg.raw_path.stem.removesuffix(f"_{pipeline.media_tag}")
+        stem = pipeline.segment_stem(seg)
         window = _format_time_range(seg.offset_ms, seg.offset_ms + seg.duration_ms)
         prefix = f"  - {_escape_md(stem)} ({window})"
 

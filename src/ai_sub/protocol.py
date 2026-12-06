@@ -5,9 +5,9 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeFloat, NonNegativeInt
+from pydantic import BaseModel, Field, NonNegativeFloat, NonNegativeInt
 
-from ai_sub.config import RetryPolicy, ServiceTier
+from ai_sub.config import ModelName, RetryPolicy, ServiceTier
 from ai_sub.jobs.job_base import EncodingMode, TaskType
 from ai_sub.jobs.lyrics import LyricsJob
 from ai_sub.jobs.subtitles import DetectedMusicalPerformance, Subtitles, SubtitlesJob
@@ -19,7 +19,7 @@ class TaskClaimRequest(BaseModel):
 
     worker_id: str = Field(description="Unique identifier for the worker.")
     client_version: str = Field(description="Installed ai-sub package version of the worker node.")
-    models: list[str] = Field(description="List of unexhausted model identifiers supported by the worker.")
+    models: list[ModelName] = Field(description="List of unexhausted model identifiers supported by the worker.")
     search_tools: list[str] = Field(
         default_factory=list,
         description="List of search tools available on the worker (e.g. ['tinyfish', 'lrclib']).",
@@ -28,8 +28,6 @@ class TaskClaimRequest(BaseModel):
 
 class TaskClaimResponse(BaseModel):
     """Task details and structured domain parameters returned to a worker upon successful claim."""
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     task_id: str = Field(description="Unique task identifier (e.g. 'part_001').")
     task_type: TaskType = Field(description="Type of task to execute.")

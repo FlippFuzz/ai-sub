@@ -375,7 +375,7 @@ class GeminiExecutor:
     ai_settings: AiSettings
     default_retry_settings: RetryPolicy
     _client: genai.Client
-    _quota_exhausted: dict[str, bool]
+    _quota_exhausted: set[str]
     _request_limiters: dict[str, Limiter]
     _token_limiters: dict[str, Limiter]
     _last_cleanup_time: float
@@ -397,7 +397,7 @@ class GeminiExecutor:
         if self.ai_settings.key is None:
             raise ValueError("Google Gemini API key is missing.")
 
-        self._quota_exhausted = {}
+        self._quota_exhausted = set()
         self._request_limiters = {}
         self._token_limiters = {}
         self._last_cleanup_time = 0.0
@@ -423,24 +423,23 @@ class GeminiExecutor:
             self._client.close()
 
     def _get_limiters(self, model_id: str) -> tuple[Limiter, Limiter]:
-        """Retrieves or creates rate limiters for a specific model ID.
+        """Retrieves or creates rate limiters for a canonical lowercase model ID.
 
         Args:
-            model_id: Model identifier string.
+            model_id: Canonical lowercase model identifier string.
 
         Returns:
             tuple[Limiter, Limiter]: Request rate limiter and token rate limiter.
         """
-        limiter_key = model_id.strip().lower()
-        if limiter_key not in self._request_limiters:
-            rpm, tpm = self.ai_settings.resolve_rate_limits(limiter_key)
-            self._request_limiters[limiter_key] = limiter_factory.create_inmemory_limiter(
+        if model_id not in self._request_limiters:
+            rpm, tpm = self.ai_settings.resolve_rate_limits(model_id)
+            self._request_limiters[model_id] = limiter_factory.create_inmemory_limiter(
                 rate_per_duration=rpm, duration=Duration.MINUTE
             )
-            self._token_limiters[limiter_key] = limiter_factory.create_inmemory_limiter(
+            self._token_limiters[model_id] = limiter_factory.create_inmemory_limiter(
                 rate_per_duration=tpm, duration=Duration.MINUTE
             )
-        return self._request_limiters[limiter_key], self._token_limiters[limiter_key]
+        return self._request_limiters[model_id], self._token_limiters[model_id]
 
     async def _retry_operation(
         self,
@@ -455,7 +454,7 @@ class GeminiExecutor:
             operation: Async callable receiving (attempt_number, max_attempts) and executing the request.
             retry: Effective retry policy.
             op_label: Descriptive operation label for log messages.
-            model_id: Optional model ID to mark quota-exhausted on daily quota errors. Defaults to None.
+            model_id: Optional canonical model ID to mark quota-exhausted on daily quota errors. Defaults to None.
 
         Returns:
             R: Operation return value.
@@ -473,7 +472,7 @@ class GeminiExecutor:
             except Exception as err:
                 if _is_daily_quota_exceeded(err):
                     if model_id:
-                        self._quota_exhausted[model_id] = True
+                        self._quota_exhausted.add(model_id)
                         logfire.warning(f"Daily quota exhausted for {model_id}: {err}")
                     raise QuotaExceededError(str(err)) from err
 
@@ -729,7 +728,7 @@ class GeminiExecutor:
         """Executes a single search turn call to Gemini Interactions API with rate limiter acquisition.
 
         Args:
-            model_id: Target Gemini model identifier.
+            model_id: Target canonical Gemini model identifier.
             input_payload: Current search turn input.
             previous_interaction_id: Previous interaction ID for stateful turns.
             system_instruction: System instruction prompt.
@@ -749,7 +748,7 @@ class GeminiExecutor:
             QuotaExceededError: If daily project quota is exhausted.
             InteractionFailedError: If the interaction status is 'failed' or 'cancelled'.
         """
-        if self._quota_exhausted.get(model_id, False):
+        if model_id in self._quota_exhausted:
             raise QuotaExceededError(f"Daily quota previously exhausted for model '{model_id}'.")
 
         req_limiter, tok_limiter = self._get_limiters(model_id)
@@ -942,7 +941,7 @@ class GeminiExecutor:
         """Executes a single end-to-end multi-turn interaction session until final model output is validated.
 
         Args:
-            model_id: Gemini model identifier.
+            model_id: Canonical Gemini model identifier.
             initial_input: Initial multimodal payload.
             prompt: Prompt container with system and user instructions.
             response_type: Target Pydantic model response schema.
@@ -1099,10 +1098,10 @@ class GeminiExecutor:
             ValidationError: If model output validation fails and validation retries are exhausted.
             ValueError: If input arguments or model identifiers are invalid.
         """
-        model_id = model_name.strip()
+        model_id = model_name.strip().lower()
         if not model_id:
             raise ValueError("Model identifier must not be empty.")
-        if self._quota_exhausted.get(model_id, False):
+        if model_id in self._quota_exhausted:
             raise QuotaExceededError(f"Daily quota previously exhausted for model '{model_id}'.")
 
         effective_retry = retry_settings or self.default_retry_settings

@@ -15,9 +15,9 @@ from pydantic_settings import SettingsConfigDict
 from ai_sub.config import (
     AiSettings,
     LoggingSettings,
+    ModelNameList,
     SearchSettings,
     SearchTool,
-    StringList,
     YamlFileSettings,
     merge_section_defaults,
 )
@@ -92,7 +92,7 @@ class WorkerSettings(YamlFileSettings):
         default=2,
         description="Number of concurrent execution slots per configured model.",
     )
-    models: StringList = Field(
+    models: ModelNameList = Field(
         default_factory=lambda: [
             "gemini-4-hydrogen",
             "gemini-3.8-flash",

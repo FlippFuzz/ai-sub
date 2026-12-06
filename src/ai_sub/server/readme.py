@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10,7 +9,7 @@ from typing import Any
 
 import logfire
 
-from ai_sub.config import atomic_write_text
+from ai_sub.config import atomic_write_text, load_json_dict
 from ai_sub.shortcode import parse_subtitle_track
 
 JST = timezone(timedelta(hours=9))
@@ -35,15 +34,7 @@ def update_channel_readme(uploader_dir: Path, player_base_url: str) -> None:
             continue
 
         meta_file = v_dir / "video_meta.json"
-        meta_data: dict[str, Any] = {}
-        if meta_file.is_file():
-            try:
-                with open(meta_file, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, dict):
-                        meta_data = loaded
-            except Exception as e:
-                logfire.warning(f"Failed to read {meta_file}: {e}")
+        meta_data = load_json_dict(meta_file, warn=True) or {}
 
         vid = str(meta_data.get("video_id") or v_dir.name)
         title = str(meta_data.get("title") or vid)

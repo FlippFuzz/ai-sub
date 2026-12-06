@@ -19,6 +19,7 @@ from ai_sub.config import (
     SplittingSettings,
     StageExecutionConfig,
     atomic_write_text,
+    load_json_dict,
 )
 from ai_sub.jobs.job_base import AiJob, TaskType
 from ai_sub.jobs.reencode import ReencodeJob
@@ -57,9 +58,8 @@ def _parse_resume_meta(
     Raises:
         ValueError: If metadata fields or raw media paths are invalid or missing.
     """
-    with open(meta_file, "r", encoding="utf-8") as f:
-        meta = json.load(f)
-    if not isinstance(meta, dict):
+    meta = load_json_dict(meta_file)
+    if meta is None:
         raise ValueError("invalid metadata object")
 
     raw_path_str = str(meta.get("raw_path") or "")
@@ -637,6 +637,35 @@ class ComboRunner:
             if pipeline.is_done():
                 self._reencode_wake_event.set()
 
+    @staticmethod
+    def _resolve_ignored_task_status(pipeline: Pipeline, task: ServerTask) -> TaskStatus:
+        """Derives ServerTask status from pipeline stage state when a failure report is ignored.
+
+        Args:
+            pipeline: Active Pipeline instance.
+            task: Target ServerTask instance.
+
+        Returns:
+            TaskStatus: Status matching the underlying pipeline stage state.
+        """
+        if task.task_type == TaskType.SUMMARY:
+            if pipeline.summary.response is not None:
+                return TaskStatus.COMPLETED
+            return TaskStatus.FAILED if pipeline.summary.exhausted else TaskStatus.PENDING
+
+        if task.segment_index is not None and 0 <= task.segment_index < len(pipeline.segments):
+            seg = pipeline.segments[task.segment_index]
+            if task.task_type == TaskType.SUBTITLES:
+                if seg.subtitles_response is not None:
+                    return TaskStatus.COMPLETED
+                return TaskStatus.FAILED if seg.subtitles_exhausted else TaskStatus.PENDING
+            if task.task_type == TaskType.LYRICS:
+                if seg.lyrics_response is not None:
+                    return TaskStatus.COMPLETED
+                return TaskStatus.FAILED if seg.lyrics_exhausted else TaskStatus.PENDING
+
+        return TaskStatus.PENDING
+
     async def on_task_failed(
         self,
         task_id: str,
@@ -672,6 +701,10 @@ class ComboRunner:
             self._reencode_wake_event.set()
         elif outcome.action == "exhausted":
             task.status = TaskStatus.FAILED
+            if pipeline.is_done():
+                self._reencode_wake_event.set()
+        else:
+            task.status = self._resolve_ignored_task_status(pipeline, task)
             if pipeline.is_done():
                 self._reencode_wake_event.set()
 

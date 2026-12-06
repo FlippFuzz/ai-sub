@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
+import logfire
 from annotated_types import Ge, Gt
 from dotenv import dotenv_values
 from logfire import LevelName
@@ -71,6 +72,26 @@ def _get_env_value(*names: str) -> str | None:
     return None
 
 
+def _normalize_model_name(val: Any) -> Any:
+    """Normalizes a model identifier string by stripping whitespace and lowercasing.
+
+    Args:
+        val: Raw model identifier input.
+
+    Returns:
+        Any: Normalized lowercase model string, or original non-string value for Pydantic validation.
+
+    Raises:
+        ValueError: If val is a blank or whitespace-only string.
+    """
+    if isinstance(val, str):
+        cleaned = val.strip().lower()
+        if not cleaned:
+            raise ValueError("Model name must not be empty.")
+        return cleaned
+    return val
+
+
 def _parse_string_list(val: Any) -> list[str] | Any:
     """Parses a list of strings from None, a Python list, JSON array, or comma-separated string.
 
@@ -119,6 +140,8 @@ def _parse_list_items(val: Any, transform: Callable[[str], Any]) -> list[Any] | 
     return [transform(item) for item in parsed] if isinstance(parsed, list) else parsed
 
 
+ModelName = Annotated[str, BeforeValidator(_normalize_model_name)]
+ModelNameList = Annotated[list[ModelName], NoDecode, BeforeValidator(_parse_string_list)]
 StringList = Annotated[list[str], NoDecode, BeforeValidator(_parse_string_list)]
 SearchToolList = Annotated[list[SearchTool], NoDecode, BeforeValidator(lambda val: _parse_list_items(val, str.lower))]
 PathList = Annotated[list[Path], NoDecode, BeforeValidator(lambda val: _parse_list_items(val, Path))]
@@ -341,6 +364,33 @@ def atomic_write_text(path: Path, content: str) -> None:
                 temp_path.unlink()
             except OSError:
                 pass
+
+
+def load_json_dict(path: Path, *, warn: bool = False) -> dict[str, Any] | None:
+    """Reads a JSON file and returns its dictionary payload, or None if missing or invalid.
+
+    Args:
+        path: Source JSON file path.
+        warn: Whether to log a warning if an existing file cannot be parsed as a JSON object.
+            Defaults to False.
+
+    Returns:
+        dict[str, Any] | None: Parsed dictionary, or None if absent, unreadable, or not a JSON object.
+    """
+    if not path.is_file():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        if warn:
+            logfire.warning(f"Failed to read JSON file {path.name}: {e}")
+        return None
+    if not isinstance(data, dict):
+        if warn:
+            logfire.warning(f"Expected JSON object in {path.name}, got {type(data).__name__}.")
+        return None
+    return data
 
 
 class LoggingSettings(BaseConfigModel):
@@ -633,13 +683,12 @@ class SearchSettings(BaseConfigModel):
             ValueError: If a required search API key is missing or blank.
         """
         for tool in self.tools:
-            clean = tool.strip().lower()
-            if clean in _SEARCH_PROVIDER_KEY_FIELDS:
-                key = self.get_key_for_provider(clean)
+            if tool in _SEARCH_PROVIDER_KEY_FIELDS:
+                key = self.get_key_for_provider(tool)
                 if key is None or not key.get_secret_value().strip():
-                    field_name, env_name = _SEARCH_PROVIDER_KEY_FIELDS[clean]
+                    field_name, env_name = _SEARCH_PROVIDER_KEY_FIELDS[tool]
                     raise ValueError(
-                        f"A search API key must be provided for '{clean}' via 'ai.search.{field_name}', "
+                        f"A search API key must be provided for '{tool}' via 'ai.search.{field_name}', "
                         f"'{env_prefix}_AI_SEARCH_{field_name.upper()}', or the "
                         f"{env_name} environment variable."
                     )
@@ -763,7 +812,7 @@ class SplittingSettings(BaseConfigModel):
 class StageExecutionConfig(BaseConfigModel):
     """Per-stage model, tier, and agentic execution configuration."""
 
-    model: str = Field(description="Gemini model identifier (e.g. 'gemini-4-hydrogen').")
+    model: ModelName = Field(description="Gemini model identifier (e.g. 'gemini-4-hydrogen').")
     tier: ServiceTier | None = Field(
         default=None,
         description="Optional Google Gemini service tier.",

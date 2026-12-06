@@ -82,6 +82,7 @@ class WorkerRunner:
     _claim_polls_per_model: dict[str, int]
     _error_retry_slots: int
     _last_busy_timestamp: float
+    _error_since: float | None
     _deadline: float | None
     _version_mismatch: bool
     _fatal_error: bool
@@ -107,6 +108,7 @@ class WorkerRunner:
         self._claim_polls_per_model = {model: 0 for model in unique_models}
         self._error_retry_slots = 0
         self._last_busy_timestamp = monotonic()
+        self._error_since = None
         self._deadline = None
         self._version_mismatch = False
         self._fatal_error = False
@@ -168,22 +170,35 @@ class WorkerRunner:
             or (self._deadline is not None and monotonic() >= self._deadline)
         )
 
-    def _is_idle_timed_out(self, timeout_s: float, ignore_polls: bool = False) -> bool:
-        """Checks whether all slots are idle and the idle or error timeout has elapsed (caller holds _cond).
+    def _idle_or_error_elapsed(self, is_error: bool) -> float | None:
+        """Returns elapsed idle or error-streak seconds when no tasks are active (caller holds _cond).
 
         Args:
-            timeout_s: Timeout duration in seconds.
-            ignore_polls: Whether to ignore in-flight claim polls and error retries (used for error timeouts).
-                Defaults to False.
+            is_error: True to measure time since the current error streak began; False for idle duration.
 
         Returns:
-            bool: True if no blocking work remains and elapsed idle time reached timeout_s.
+            float | None: Elapsed seconds if no active work prevents timing out, or None otherwise.
         """
         if sum(self._active_tasks_per_model.values()) > 0:
-            return False
-        if not ignore_polls and (sum(self._claim_polls_per_model.values()) > 0 or self._error_retry_slots > 0):
-            return False
-        return (monotonic() - self._last_busy_timestamp) >= timeout_s
+            return None
+        if is_error:
+            return (monotonic() - self._error_since) if self._error_since is not None else 0.0
+        if sum(self._claim_polls_per_model.values()) > 0 or self._error_retry_slots > 0:
+            return None
+        return monotonic() - self._last_busy_timestamp
+
+    def _is_timed_out(self, timeout_s: float, is_error: bool) -> bool:
+        """Checks whether the idle or error timeout has elapsed with no blocking work (caller holds _cond).
+
+        Args:
+            timeout_s: Timeout threshold in seconds.
+            is_error: True to evaluate error-streak timeout; False for idle timeout.
+
+        Returns:
+            bool: True if elapsed duration reached timeout_s, False otherwise.
+        """
+        elapsed = self._idle_or_error_elapsed(is_error)
+        return elapsed is not None and elapsed >= timeout_s
 
     def _notify_model_state_change(self) -> None:
         """Triggers worker shutdown if all models are finished and wakes waiting slots (caller holds _cond)."""
@@ -508,21 +523,10 @@ class WorkerRunner:
             self._cond.notify_all()
             return True
 
-        idle_timeout_s = self.settings.idletimeout.total_seconds()
-        if not is_error and self._idle_draining and self._is_idle_timed_out(idle_timeout_s):
-            elapsed = monotonic() - self._last_busy_timestamp
-            logfire.info(
-                f"[{slot_label}] All slots have been idle for {elapsed / 60:.1f}m "
-                f"(timeout: {idle_timeout_s / 60:.1f}m). Shutting down worker."
-            )
-            self._shutdown = True
-            self._cond.notify_all()
-            return True
-
-        if not self._is_idle_timed_out(timeout_s, ignore_polls=is_error):
+        elapsed = self._idle_or_error_elapsed(is_error)
+        if elapsed is None or elapsed < timeout_s:
             return False
 
-        elapsed = monotonic() - self._last_busy_timestamp
         if is_error:
             logfire.error(
                 f"[{slot_label}] Server unreachable or failing claims for {elapsed:.1f}s. Shutting down worker."
@@ -567,7 +571,8 @@ class WorkerRunner:
             active_count = sum(self._active_tasks_per_model.values())
             poll_count = sum(self._claim_polls_per_model.values())
             has_pending_polls = poll_count > 0 or self._error_retry_slots > 0
-            elapsed = monotonic() - self._last_busy_timestamp
+            base_ts = self._error_since if (is_error and self._error_since is not None) else self._last_busy_timestamp
+            elapsed = monotonic() - base_ts
 
             if not is_error and (
                 self._idle_draining or (active_count == 0 and has_pending_polls and elapsed >= timeout_s)
@@ -585,7 +590,7 @@ class WorkerRunner:
 
             self._cond.notify_all()
             while not self._should_stop(model) and (
-                is_error or (not self._idle_draining and not self._is_idle_timed_out(timeout_s))
+                is_error or (not self._idle_draining and not self._is_timed_out(timeout_s, is_error=False))
             ):
                 remaining = deadline - monotonic()
                 if remaining <= 0:
@@ -698,6 +703,8 @@ class WorkerRunner:
                         if not slot_in_error:
                             slot_in_error = True
                             self._error_retry_slots += 1
+                        if self._error_since is None:
+                            self._error_since = monotonic()
                         if await self._wait_after_poll(model, slot_label, 5.0, error_timeout_seconds, is_error=True):
                             break
                         if not self._should_stop(model):
@@ -712,6 +719,7 @@ class WorkerRunner:
                             self._error_retry_slots = max(0, self._error_retry_slots - 1)
                         self._active_tasks_per_model[model] = self._active_tasks_per_model.get(model, 0) + 1
                         self._fatal_error = False
+                        self._error_since = None
                         self._idle_draining = False
                         self._last_busy_timestamp = monotonic()
                         self._cond.notify_all()
@@ -731,6 +739,7 @@ class WorkerRunner:
                     if slot_in_error:
                         slot_in_error = False
                         self._error_retry_slots = max(0, self._error_retry_slots - 1)
+                    self._error_since = None
                     if await self._wait_after_poll(
                         model, slot_label, poll_seconds, idle_timeout_seconds, is_error=False
                     ):
@@ -739,6 +748,8 @@ class WorkerRunner:
             if slot_in_error:
                 async with self._cond:
                     self._error_retry_slots = max(0, self._error_retry_slots - 1)
+                    if self._error_retry_slots == 0:
+                        self._error_since = None
                     self._cond.notify_all()
 
     async def run(self) -> int:
@@ -754,6 +765,7 @@ class WorkerRunner:
 
         self.settings.workdir.mkdir(parents=True, exist_ok=True)
         self._last_busy_timestamp = monotonic()
+        self._error_since = None
 
         concurrency = self.settings.concurrency
         total_slots = len(models) * concurrency

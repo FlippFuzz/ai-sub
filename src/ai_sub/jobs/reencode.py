@@ -37,10 +37,6 @@ class ReencodeJob(BaseJob):
         default=None,
         description="Hardware or software encoder to use.",
     )
-    keyframe_only: bool = Field(
-        default=False,
-        description="Whether to decode only keyframes from the input video.",
-    )
     segment_index: int | None = Field(
         default=None,
         description="Segment chunk index if this job compresses a segment, or None for summary proxy.",
@@ -68,6 +64,5 @@ class ReencodeJob(BaseJob):
             bitrate=self.bitrate,
             encoder=self.encoder or "libx264",
             duration_tolerance_ms=self.duration_tolerance_ms,
-            keyframe_only=self.keyframe_only,
         )
         return ReencodeResult(path=self.output_file, fps=effective_fps)

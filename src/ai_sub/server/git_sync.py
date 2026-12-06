@@ -19,7 +19,7 @@ import logfire
 from git import Repo
 from git.exc import GitCommandError, InvalidGitRepositoryError, NoSuchPathError
 
-from ai_sub.config import atomic_write_text
+from ai_sub.config import atomic_write_text, load_json_dict
 from ai_sub.server.readme import update_channel_readme
 from ai_sub.server.server_config import GitConfig
 from ai_sub.shortcode import parse_subtitle_track, subtitle_track_sort_key
@@ -453,14 +453,8 @@ class GitSyncManager:
 
                     meta_file = video_dir / "video_meta.json"
                     is_yt = True
-                    if meta_file.is_file():
-                        try:
-                            with open(meta_file, "r", encoding="utf-8") as f:
-                                meta_data = json.load(f)
-                            if isinstance(meta_data, dict) and "source_type" in meta_data:
-                                is_yt = meta_data.get("source_type") == "youtube"
-                        except Exception:
-                            pass
+                    if (meta_data := load_json_dict(meta_file)) is not None and "source_type" in meta_data:
+                        is_yt = meta_data.get("source_type") == "youtube"
 
                     for srt in sorted(video_dir.glob("*.srt"), key=lambda p: p.name):
                         try:
@@ -759,17 +753,14 @@ class GitSyncManager:
             "timestamp": 0,
         }
 
-        if meta_file and meta_file.is_file():
+        if meta_file and (raw := load_json_dict(meta_file, warn=True)) is not None:
+            clean_meta["channel_name"] = raw.get("channel_name")
+            clean_meta["title"] = str(raw.get("title") or "").strip() or video_id
+            clean_meta["source_type"] = str(raw.get("source_type") or "").strip() or "youtube"
             try:
-                with open(meta_file, "r", encoding="utf-8") as f:
-                    raw = json.load(f)
-                if isinstance(raw, dict):
-                    clean_meta["channel_name"] = raw.get("channel_name")
-                    clean_meta["title"] = str(raw.get("title") or video_id).strip()
-                    clean_meta["source_type"] = str(raw.get("source_type") or "youtube")
-                    clean_meta["timestamp"] = int(raw.get("timestamp") or 0)
-            except Exception as e:
-                logfire.warning(f"Failed to read metadata from {meta_file}: {e}")
+                clean_meta["timestamp"] = int(raw.get("timestamp") or 0)
+            except (ValueError, TypeError):
+                pass
 
         clean_meta["subtitles"] = self._discover_video_subtitles(video_dir)
 

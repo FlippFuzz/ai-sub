@@ -22,7 +22,7 @@ from git.exc import InvalidGitRepositoryError, NoSuchPathError
 from pydantic import BaseModel, Field, RootModel
 from yt_dlp import YoutubeDL
 
-from ai_sub.config import atomic_write_text
+from ai_sub.config import atomic_write_text, load_json_dict
 from ai_sub.server.git_sync import redact_url_credentials
 from ai_sub.server.server_config import YoutubeSourceConfig
 from ai_sub.video import ensure_ffmpeg, sanitize_uploader
@@ -462,14 +462,11 @@ class YouTubeClient:
 
     def _load_channel_map(self) -> None:
         """Loads cached channel mappings from disk if present."""
-        if not self.mapping_file.is_file():
+        if (data := load_json_dict(self.mapping_file, warn=True)) is None:
             return
         try:
-            with open(self.mapping_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                with self._channel_lock:
-                    self._channel_map = ChannelMap.model_validate(data)
+            with self._channel_lock:
+                self._channel_map = ChannelMap.model_validate(data)
             logfire.debug(f"Loaded {len(self._channel_map.root)} channel mappings from {self.mapping_file.name}")
         except Exception as e:
             logfire.warning(f"Could not load channel mapping file {self.mapping_file.name}: {e}")
