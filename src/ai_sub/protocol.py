@@ -5,10 +5,10 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field, NonNegativeFloat, NonNegativeInt
 
-from ai_sub.config import RetrySettings, ServiceTier
-from ai_sub.jobs.job_base import TaskType
+from ai_sub.config import ModelName, RetryPolicy, ServiceTier
+from ai_sub.jobs.job_base import EncodingMode, TaskType
 from ai_sub.jobs.lyrics import LyricsJob
 from ai_sub.jobs.subtitles import DetectedMusicalPerformance, Subtitles, SubtitlesJob
 from ai_sub.jobs.summary import SummaryAiResponse, SummaryJob
@@ -19,7 +19,7 @@ class TaskClaimRequest(BaseModel):
 
     worker_id: str = Field(description="Unique identifier for the worker.")
     client_version: str = Field(description="Installed ai-sub package version of the worker node.")
-    models: list[str] = Field(description="List of unexhausted model identifiers supported by the worker.")
+    models: list[ModelName] = Field(description="List of unexhausted model identifiers supported by the worker.")
     search_tools: list[str] = Field(
         default_factory=list,
         description="List of search tools available on the worker (e.g. ['tinyfish', 'lrclib']).",
@@ -28,8 +28,6 @@ class TaskClaimRequest(BaseModel):
 
 class TaskClaimResponse(BaseModel):
     """Task details and structured domain parameters returned to a worker upon successful claim."""
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     task_id: str = Field(description="Unique task identifier (e.g. 'part_001').")
     task_type: TaskType = Field(description="Type of task to execute.")
@@ -70,12 +68,24 @@ class TaskClaimResponse(BaseModel):
         default=None,
         description="Optional Google Gemini service tier.",
     )
+    fps: NonNegativeFloat | None = Field(
+        default=None,
+        description="Active media framerate in FPS (0.0 for audio-only), or None if not yet probed.",
+    )
+    encoding: EncodingMode = Field(
+        default="raw",
+        description="Active media encoding mode ('raw', 'keyframes', 'reencoded', or 'audio').",
+    )
+    fallback_tier: NonNegativeInt = Field(
+        default=0,
+        description="Fallback re-encoding tier index (0 = initial run, 1+ = fallback FPS tier).",
+    )
     validation_buffer: timedelta = Field(
         default=timedelta(seconds=2),
         description="Allowed subtitle timestamp overflow tolerance buffer configured by the server.",
     )
-    retry: RetrySettings = Field(
-        default_factory=RetrySettings,
+    retry: RetryPolicy = Field(
+        default_factory=RetryPolicy,
         description="Task execution retry and backoff policy configured by the server.",
     )
 
@@ -94,6 +104,9 @@ class TaskClaimResponse(BaseModel):
             "model_name": self.model,
             "service_tier": self.service_tier,
             "agentic_video": self.agentic_video,
+            "fps": self.fps,
+            "encoding": self.encoding,
+            "fallback_tier": self.fallback_tier,
         }
         if self.task_type == TaskType.SUMMARY:
             return SummaryJob(name="summary", **common)

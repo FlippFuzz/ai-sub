@@ -33,6 +33,8 @@ from ai_sub.jobs.summary import SummaryAiResponse
 
 SUBTITLES_PROMPT_VERSION = 19
 
+_PUNCT_TRANSLATOR = str.maketrans("", "", string.punctuation)
+
 _SUBTITLES_SYSTEM_TEMPLATE = dedent(
     """
     <role>
@@ -104,6 +106,7 @@ def get_subtitles_prompt(
     global_summary: Any | None = None,
     segment_offset_ms: int = 0,
     segment_duration_ms: int = 0,
+    audio_only: bool = False,
 ) -> Prompt:
     """Generates the prompt for audio-visual subtitle generation.
 
@@ -112,6 +115,7 @@ def get_subtitles_prompt(
         global_summary: Optional global summary schema or dictionary.
         segment_offset_ms: Absolute start time offset of this segment in milliseconds.
         segment_duration_ms: Duration of this segment in milliseconds.
+        audio_only: Whether the media input is audio-only without video frames. Defaults to False.
 
     Returns:
         Prompt: Configured system and user prompt pair.
@@ -125,6 +129,7 @@ def get_subtitles_prompt(
         segment_offset_ms=segment_offset_ms,
         segment_duration_ms=segment_duration_ms,
         include_local_timecode_note=True,
+        audio_only=audio_only,
     )
     return Prompt(system=_SUBTITLES_SYSTEM_TEMPLATE, user=user_prompt)
 
@@ -216,7 +221,6 @@ class BaseSubtitleAiResponse(BaseModel):
             SSAFile: Parsed subtitle file container.
         """
         subs = SSAFile()
-        translator = str.maketrans("", "", string.punctuation)
 
         for item in self.subtitles:
             start = parse_timestamp_string_ms(item.start)
@@ -232,8 +236,8 @@ class BaseSubtitleAiResponse(BaseModel):
             elif not en_text:
                 text = og_text
             else:
-                en_norm = en_text.casefold().translate(translator)
-                og_norm = og_text.casefold().translate(translator)
+                en_norm = " ".join(en_text.casefold().translate(_PUNCT_TRANSLATOR).split())
+                og_norm = " ".join(og_text.casefold().translate(_PUNCT_TRANSLATOR).split())
                 text = og_text if en_norm == og_norm else f"{og_text}\n{en_text}"
 
             subs.append(SSAEvent(start=start, end=end, text=text))
@@ -359,6 +363,7 @@ class SubtitlesJob(BaseSubtitleJob):
             global_summary=self.global_summary,
             segment_offset_ms=self.segment_offset_ms,
             segment_duration_ms=self.video_duration_ms,
+            audio_only=self.encoding == "audio",
         )
         return await self._run_structured(
             ctx=ctx,

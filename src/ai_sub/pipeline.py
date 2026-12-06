@@ -4,21 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import os
 import shutil
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Self
 
 import logfire
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveFloat, PositiveInt
+from pydantic import BaseModel, Field, NonNegativeFloat, NonNegativeInt, PositiveInt
 from pysubs2 import SSAEvent, SSAFile
 
 from ai_sub.config import (
     ReencodeSettings,
+    RetryPolicy,
     RetrySettings,
     SearchSettings,
     SplittingSettings,
@@ -27,7 +26,7 @@ from ai_sub.config import (
     atomic_write_text,
 )
 from ai_sub.gemini_executor import calculate_sha256_hex
-from ai_sub.jobs.job_base import AiJob, BaseJob, TaskType, parse_timestamp_string_ms
+from ai_sub.jobs.job_base import AiJob, BaseJob, EncodingMode, TaskType
 from ai_sub.jobs.lyrics import LYRICS_PROMPT_VERSION, LyricsAiResponse, LyricsJob
 from ai_sub.jobs.reencode import ReencodeJob
 from ai_sub.jobs.subtitles import SUBTITLES_PROMPT_VERSION, SubtitlesAiResponse, SubtitlesJob
@@ -39,9 +38,10 @@ from ai_sub.video import (
     get_keyframe_fps,
     get_video_duration_ms,
     get_video_fps,
-    is_valid_reencoded_file,
+    has_audio_stream,
     sanitize_filename,
     split_video,
+    validate_reencoded_file,
 )
 
 
@@ -51,20 +51,49 @@ class FailureOutcome:
 
     action: Literal["retry", "fallback_reencode", "exhausted", "ignored"]
     fallback_tier: int = 0
-    target_fps: float | None = None
+    fps: float | None = None
+    encoding: EncodingMode = "raw"
     tier_attempts: int = 0
+
+
+@dataclass(frozen=True)
+class FallbackProbeSpec:
+    """Descriptor specifying which FFprobe checks should run off-lock before advancing fallback tiers."""
+
+    source_path: Path
+    keyframe_media: Path | None = None
+    probe_keyframe_fps: bool = False
+    probe_audio: bool = False
+
+
+@dataclass(frozen=True)
+class _StageContext:
+    """Resolved stage references for fallback probing and failure transitions."""
+
+    state: MediaStageState
+    cfg: StageReencodeSettings
+    source_path: Path
+    label: str
+    tier_attempts: int
+    concluded: bool
 
 
 class MediaStageState(BaseModel):
     """Shared media preparation and FPS fallback state for a summary or segment unit."""
 
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
     media_ready: bool = Field(default=False, description="Whether media is ready for AI inference.")
     media_path: Path | None = Field(default=None, description="Path to active compressed or raw media.")
-    target_fps: PositiveFloat | Literal["keyframes"] | None = Field(
+    fps: NonNegativeFloat | None = Field(
         default=None,
-        description="Target FPS or 'keyframes' for re-encoding, or None if using raw media.",
+        description="Active media framerate in FPS (0.0 for audio-only), or None if not yet probed.",
+    )
+    base_fps: NonNegativeFloat | None = Field(
+        default=None,
+        description="Tier-0 keyframe/base FPS preserved across fallback steps.",
+    )
+    encoding: EncodingMode = Field(
+        default="raw",
+        description="Active media encoding mode ('raw', 'keyframes', 'reencoded', or 'audio').",
     )
     fallback_tier: NonNegativeInt = Field(default=0, description="Active fallback FPS tier index.")
 
@@ -98,18 +127,6 @@ class SegmentState(MediaStageState):
     lyrics_tier_attempts: NonNegativeInt = Field(default=0, description="Non-retryable lyrics failures.")
     lyrics_response: LyricsAiResponse | None = Field(default=None, description="Completed lyrics response.")
     lyrics_exhausted: bool = Field(default=False, description="Whether lyrics exhausted retries.")
-
-
-def _float_fps(val: float | Literal["keyframes"] | None) -> float | None:
-    """Converts a numeric FPS value to float, returning None for 'keyframes' or None.
-
-    Args:
-        val: FPS target value.
-
-    Returns:
-        float | None: Numeric FPS or None.
-    """
-    return float(val) if isinstance(val, (int, float)) else None
 
 
 def _content_dump(model: BaseModel | None) -> dict[str, Any] | None:
@@ -173,77 +190,63 @@ def _append_segment_events(
         )
 
 
-def _build_nfo_xml(summary: SummaryAiResponse, title: str | None = None) -> str:
-    """Builds a Jellyfin-compatible Movie NFO XML string from a global summary response.
-
-    Args:
-        summary: Phase 1 global video summary containing plot and chapter timeline.
-        title: Optional video title to expose in `<title>`. Omitted when None.
-
-    Returns:
-        str: Formatted UTF-8 XML document string.
-    """
-    root = ET.Element("movie")
-
-    if title and (clean_title := title.strip()):
-        title_el = ET.SubElement(root, "title")
-        title_el.text = clean_title
-
-    if plot_text := summary.overall_summary.strip():
-        plot_el = ET.SubElement(root, "plot")
-        plot_el.text = plot_text
-
-    chapter_entries: list[tuple[str, int]] = []
-    prev_start_s: int | None = None
-    for ch in summary.chapters:
-        ch_title = ch.title.strip()
-        if not ch_title:
-            continue
-        try:
-            start_ms = parse_timestamp_string_ms(ch.start)
-        except ValueError:
-            continue
-
-        raw_s = start_ms // 1000
-        if prev_start_s is not None and raw_s <= prev_start_s:
-            start_s = max(prev_start_s + 1, math.ceil(start_ms / 1000))
-        else:
-            start_s = raw_s
-
-        prev_start_s = start_s
-        chapter_entries.append((ch_title, start_s))
-
-    if chapter_entries:
-        chapters_el = ET.SubElement(root, "chapters")
-        for ch_title, start_s in chapter_entries:
-            ET.SubElement(chapters_el, "chapter", name=ch_title, start=str(start_s))
-
-    ET.indent(root, space="  ")
-    body = ET.tostring(root, encoding="unicode", short_empty_elements=False)
-    return f'<?xml version="1.0" encoding="utf-8" standalone="yes"?>\n{body}\n'
-
-
-def _resolve_target_fps(
-    current_target: float | Literal["keyframes"] | None,
+def _resolve_stage_encoding(
+    current_encoding: EncodingMode,
+    current_fps: float | None,
     fallback_tier: int,
     cfg: StageReencodeSettings,
     source_path: Path,
-) -> float | Literal["keyframes"] | None:
-    """Determines target compression FPS from fallback state or size threshold configuration.
+) -> tuple[EncodingMode, float | None]:
+    """Determines encoding mode and numeric FPS from fallback state or size threshold configuration.
 
     Args:
-        current_target: Persisted fallback target FPS if already in fallback, else None.
+        current_encoding: Persisted encoding mode from checkpoint.
+        current_fps: Persisted FPS from checkpoint, if any.
         fallback_tier: Active fallback tier index (0 = initial, 1+ = fallback).
         cfg: Re-encoding settings for this stage.
         source_path: Input media file path to evaluate against threshold.
 
     Returns:
-        float | Literal["keyframes"] | None: Target FPS or 'keyframes' if re-encoding is needed, or None for raw.
+        tuple[EncodingMode, float | None]: Resolved (encoding_mode, numeric_fps_or_none).
     """
-    if fallback_tier > 0 and current_target is not None:
-        return current_target
+    if fallback_tier > 0:
+        if current_encoding == "audio" or current_fps == 0:
+            return "audio", 0.0
+        return "reencoded", current_fps
+
     if cfg.threshold > 0 and source_path.stat().st_size >= cfg.threshold:
-        return cfg.fps
+        if cfg.fps == "keyframes":
+            return "keyframes", current_fps if current_encoding == "keyframes" else None
+        if cfg.fps == 0:
+            return "audio", 0.0
+        return "reencoded", float(cfg.fps)
+
+    return "raw", current_fps if current_encoding == "raw" else None
+
+
+def _resolve_known_base_fps(
+    cfg: StageReencodeSettings,
+    fallback_tier: int,
+    encoding: EncodingMode,
+    fps: float | None,
+) -> float | None:
+    """Returns the current tier's numeric FPS when known without probing keyframes.
+
+    Args:
+        cfg: Re-encoding settings for the stage.
+        fallback_tier: Current fallback tier index.
+        encoding: Current media encoding mode.
+        fps: Current numeric FPS if known, or None.
+
+    Returns:
+        float | None: Numeric FPS at the current tier, or None if keyframes must be probed.
+    """
+    if fallback_tier > 0 and fps is not None:
+        return float(fps)
+    if encoding == "keyframes" and fps is not None:
+        return float(fps)
+    if cfg.fps != "keyframes":
+        return float(cfg.fps)
     return None
 
 
@@ -260,59 +263,87 @@ async def probe_keyframe_base_fps(
     Returns:
         float: Positive keyframe rate in FPS (defaults to 1.0 if probing fails).
     """
-    try:
-        if keyframe_media is not None and keyframe_media.is_file():
-            probed_fps = await get_video_fps(keyframe_media)
-        else:
-            probed_fps = await get_keyframe_fps(source_path)
-        if probed_fps > 0:
-            return probed_fps
-        logfire.warning(
-            f"Probed non-positive keyframe rate ({probed_fps}) for {source_path.name}; defaulting base FPS to 1.0."
-        )
-    except Exception as e:
-        logfire.warning(f"Failed to probe keyframe rate for {source_path.name} ({e}); defaulting base FPS to 1.0.")
+    if keyframe_media is not None and keyframe_media.is_file():
+        probed_fps = await get_video_fps(keyframe_media)
+    else:
+        probed_fps = await get_keyframe_fps(source_path)
+
+    if probed_fps is not None:
+        return probed_fps
+    logfire.warning(f"Could not probe keyframe rate for {source_path.name}; defaulting base FPS to 1.0.")
     return 1.0
+
+
+async def probe_fallback_info(spec: FallbackProbeSpec) -> tuple[float | None, bool | None]:
+    """Runs FFprobe keyframe-FPS and audio-stream checks concurrently off-lock.
+
+    Args:
+        spec: Probe descriptor produced by Pipeline.get_fallback_probe_spec().
+
+    Returns:
+        tuple[float | None, bool | None]: (probed_base_fps, has_audio) matching the requested flags.
+    """
+    if spec.probe_keyframe_fps and spec.probe_audio:
+        base_fps, has_audio = await asyncio.gather(
+            probe_keyframe_base_fps(spec.source_path, keyframe_media=spec.keyframe_media),
+            has_audio_stream(spec.source_path),
+        )
+        return base_fps, has_audio
+    if spec.probe_keyframe_fps:
+        return await probe_keyframe_base_fps(spec.source_path, keyframe_media=spec.keyframe_media), None
+    if spec.probe_audio:
+        return None, await has_audio_stream(spec.source_path)
+    return None, None
 
 
 async def _compute_next_fallback_fps(
     cfg: StageReencodeSettings,
     current_tier: int,
-    current_target: float | Literal["keyframes"] | None,
+    current_encoding: EncodingMode,
+    current_fps: float | None,
     existing_media: Path | None,
     source_path: Path,
     probed_base_fps: float | None = None,
-) -> float:
-    """Computes the target FPS for the next fallback re-encoding tier.
+    has_audio: bool | None = None,
+) -> tuple[float | None, float]:
+    """Computes the target FPS for the next fallback tier, snapping below minfps to 0.0 (audio-only).
 
     Args:
-        cfg: Stage re-encoding settings containing base FPS and fallback multiplier.
+        cfg: Stage re-encoding settings containing base FPS, minfps floor, and divisor.
         current_tier: Current fallback tier index before incrementing.
-        current_target: Active FPS or 'keyframes' target at the current tier.
+        current_encoding: Active encoding mode at the current tier.
+        current_fps: Active numeric FPS at the current tier, if known.
         existing_media: Compressed media path from the current tier, if present.
         source_path: Uncompressed source video path.
         probed_base_fps: Optional pre-probed base keyframe FPS computed outside locks. Defaults to None.
+        has_audio: Optional pre-probed audio-stream presence flag computed outside locks. Defaults to None.
 
     Returns:
-        float: Target FPS for the next fallback tier.
+        tuple[float | None, float]: (next_fps, tier0_base_fps) where next_fps is None if no audio stream exists.
     """
-    if probed_base_fps is not None:
-        base_fps = probed_base_fps
-    elif current_tier > 0 and isinstance(current_target, (int, float)):
-        base_fps = float(current_target)
-    elif cfg.fps == "keyframes":
-        keyframe_media = existing_media if current_target == "keyframes" else None
-        base_fps = await probe_keyframe_base_fps(source_path, keyframe_media=keyframe_media)
+    divisor = float(cfg.fallback.divisor)
+    known = _resolve_known_base_fps(cfg, current_tier, current_encoding, current_fps)
+    if known is not None:
+        step_fps = known
+        tier0_base = known * (divisor**current_tier)
     else:
-        base_fps = float(cfg.fps)
+        if probed_base_fps is not None:
+            tier0_base = probed_base_fps
+        else:
+            keyframe_media = existing_media if current_encoding == "keyframes" else None
+            tier0_base = await probe_keyframe_base_fps(source_path, keyframe_media=keyframe_media)
+        step_fps = tier0_base / (divisor**current_tier)
 
-    return base_fps / float(cfg.fallback.multiplier)
+    candidate_fps = step_fps / divisor
+    if candidate_fps >= cfg.fallback.minfps:
+        return candidate_fps, tier0_base
+
+    audio_available = has_audio if has_audio is not None else await has_audio_stream(source_path)
+    return (0.0 if audio_available else None), tier0_base
 
 
 class Pipeline(BaseModel):
     """Manages the full lifecycle, media preparation, on-disk checkpoints, and DAG state for a video."""
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     raw_video_path: Path = Field(description="Filesystem path to the raw input video.")
     job_dir: Path = Field(description="Working directory containing state files and segments for this video.")
@@ -350,6 +381,23 @@ class Pipeline(BaseModel):
 
     summary: SummaryState = Field(default_factory=SummaryState, description="Whole-video summary unit state.")
     segments: list[SegmentState] = Field(default_factory=list, description="Ordered per-segment state machines.")
+
+    def get_retry_settings(self, task_type: TaskType) -> RetryPolicy:
+        """Resolves the effective retry policy for a pipeline task type based on its configured model.
+
+        Args:
+            task_type: AI task type (SUMMARY, SUBTITLES, or LYRICS).
+
+        Returns:
+            RetryPolicy: Effective retry policy for the stage's model.
+        """
+        if task_type == TaskType.SUMMARY:
+            model = self.summary_config.model
+        elif task_type == TaskType.SUBTITLES:
+            model = self.subtitles_config.model
+        else:
+            model = self.lyrics_config.model
+        return self.retry_settings.resolve_for_model(model)
 
     @property
     def summary_aborted(self) -> bool:
@@ -404,6 +452,26 @@ class Pipeline(BaseModel):
             return True
         return seg.lyrics_response is not None or seg.lyrics_exhausted
 
+    def get_stage_media_state(
+        self,
+        task_type: TaskType,
+        segment_index: int | None = None,
+    ) -> MediaStageState | None:
+        """Returns the SummaryState or SegmentState associated with a task type and segment index.
+
+        Args:
+            task_type: Target AI stage (SUMMARY, SUBTITLES, or LYRICS).
+            segment_index: Zero-based segment index for segment stages. Defaults to None.
+
+        Returns:
+            MediaStageState | None: Active stage media state, or None if unavailable.
+        """
+        if task_type == TaskType.SUMMARY:
+            return self.summary
+        if segment_index is not None and 0 <= segment_index < len(self.segments):
+            return self.segments[segment_index]
+        return None
+
     @classmethod
     async def create(
         cls,
@@ -433,7 +501,7 @@ class Pipeline(BaseModel):
         """Asynchronously initializes the pipeline, probes media, splits segments, and resumes checkpoints.
 
         Loads YAML state checkpoints before validating compressed media on disk so any unit
-        in a fallback FPS tier validates against its persisted target FPS.
+        in a fallback FPS tier validates against its persisted encoding and FPS.
 
         Args:
             raw_video_path: Path to the raw input video.
@@ -494,6 +562,7 @@ class Pipeline(BaseModel):
             split_duration_s=split_duration_s,
             media_tag=resolved_tag,
             duration_tolerance_ms=split_tolerance_ms,
+            input_duration_ms=total_duration_ms,
         )
         if not all_segments:
             raise RuntimeError(f"No video segments produced for {raw_resolved.name}.")
@@ -592,12 +661,12 @@ class Pipeline(BaseModel):
             segments=segments,
         )
 
-        # 6. Load YAML checkpoints first so fallback FPS targets are known before media validation
+        # 6. Load YAML checkpoints first so fallback state is known before media validation
         instance._discover_on_disk_state()
         await instance._prepare_media_states()
         return instance
 
-    def _segment_yaml_stem(self, seg: SegmentState) -> str:
+    def segment_stem(self, seg: SegmentState) -> str:
         """Returns the segment YAML checkpoint stem without the video media tag suffix.
 
         Args:
@@ -608,11 +677,26 @@ class Pipeline(BaseModel):
         """
         return seg.raw_path.stem.removesuffix(f"_{self.media_tag}")
 
-    def _fallback_stage_context(
+    def _reencoded_output_path(
         self,
-        task_type: TaskType,
-        seg: SegmentState | None,
-    ) -> tuple[MediaStageState, StageReencodeSettings, Path, str, int, bool]:
+        encoding: EncodingMode,
+        seg: SegmentState | None = None,
+    ) -> Path:
+        """Returns the compressed media file path (.m4a for audio-only, .mp4 otherwise).
+
+        Args:
+            encoding: Target media encoding mode.
+            seg: Target segment state, or None for the summary proxy. Defaults to None.
+
+        Returns:
+            Path: Destination path for the compressed media output.
+        """
+        ext = ".m4a" if encoding == "audio" else ".mp4"
+        if seg is None:
+            return self.job_dir / f"reencoded_summary_{self.media_tag}{ext}"
+        return self.job_dir / f"reencoded_{seg.raw_path.stem}{ext}"
+
+    def _fallback_stage_context(self, task_type: TaskType, seg: SegmentState | None) -> _StageContext:
         """Resolves media state, re-encode rules, source path, label, attempts, and conclusion flag for a stage.
 
         Args:
@@ -620,48 +704,48 @@ class Pipeline(BaseModel):
             seg: Target segment state when task_type is SUBTITLES.
 
         Returns:
-            tuple[MediaStageState, StageReencodeSettings, Path, str, int, bool]:
-                (media_state, reencode_cfg, source_path, label, tier_attempts, is_concluded).
+            _StageContext: Resolved stage references and failure status.
         """
         if task_type == TaskType.SUMMARY:
             s = self.summary
-            return (
-                s,
-                self.reencode_settings.summary,
-                self.raw_video_path,
-                "Summary",
-                s.tier_attempts,
-                s.response is not None or s.exhausted,
+            return _StageContext(
+                state=s,
+                cfg=self.reencode_settings.summary,
+                source_path=self.raw_video_path,
+                label="Summary",
+                tier_attempts=s.tier_attempts,
+                concluded=s.response is not None or s.exhausted,
             )
         assert seg is not None
-        return (
-            seg,
-            self.reencode_settings.segment,
-            seg.raw_path,
-            f"Subtitles for '{self._segment_yaml_stem(seg)}'",
-            seg.subtitles_tier_attempts,
-            seg.subtitles_response is not None or seg.subtitles_exhausted,
+        return _StageContext(
+            state=seg,
+            cfg=self.reencode_settings.segment,
+            source_path=seg.raw_path,
+            label=f"Subtitles for '{self.segment_stem(seg)}'",
+            tier_attempts=seg.subtitles_tier_attempts,
+            concluded=seg.subtitles_response is not None or seg.subtitles_exhausted,
         )
 
     def _restore_failure_state(
         self,
         job: AiJob,
-        fallback_attempts: int,
-    ) -> tuple[int, int, float | Literal["keyframes"] | None, bool]:
-        """Resolves fallback tier, attempt count, target FPS, and exhaustion from an incomplete checkpoint.
+        fallback_enabled: bool,
+        max_runs: int,
+    ) -> tuple[int, int, float | None, float | None, EncodingMode, bool]:
+        """Resolves fallback tier, attempt count, FPS, base FPS, encoding, and exhaustion from a checkpoint.
 
         Args:
             job: Loaded incomplete AiJob checkpoint (response is None).
-            fallback_attempts: Configured fallback tier count for this stage.
+            fallback_enabled: Whether FPS fallback is enabled for this stage.
+            max_runs: Maximum non-retryable attempts per FPS tier.
 
         Returns:
-            tuple[int, int, float | Literal["keyframes"] | None, bool]:
-                (fallback_tier, tier_attempts, target_fps, exhausted).
+            tuple[int, int, float | None, float | None, EncodingMode, bool]:
+                (fallback_tier, tier_attempts, fps, base_fps, encoding, exhausted).
         """
-        was_exhausted = job.exhausted or (
-            job.tier_attempts >= self.retry_settings.maxruns and job.fallback_tier >= fallback_attempts
-        )
-        return job.fallback_tier, job.tier_attempts, job.target_fps, was_exhausted
+        at_terminal_tier = (not fallback_enabled) or (job.encoding == "audio")
+        was_exhausted = job.exhausted or (job.tier_attempts >= max_runs and at_terminal_tier)
+        return job.fallback_tier, job.tier_attempts, job.fps, job.base_fps, job.encoding, was_exhausted
 
     def _checkpoint_matches(
         self,
@@ -705,8 +789,11 @@ class Pipeline(BaseModel):
         changes between runs; invalidation is scoped to prompt versions, stage model names,
         source video identity/duration, segment boundaries, and upstream stage outputs.
         """
-        summary_fallbacks = self.reencode_settings.summary.fallback.attempts
-        segment_fallbacks = self.reencode_settings.segment.fallback.attempts
+        summary_fallback_enabled = self.reencode_settings.summary.fallback.enabled
+        segment_fallback_enabled = self.reencode_settings.segment.fallback.enabled
+        summary_max_runs = self.get_retry_settings(TaskType.SUMMARY).maxruns
+        subtitles_max_runs = self.get_retry_settings(TaskType.SUBTITLES).maxruns
+        lyrics_max_runs = self.get_retry_settings(TaskType.LYRICS).maxruns
 
         if self.summary_enabled:
             summary_file = self.job_dir / f"summary.{self.summary_shortcode}.yaml"
@@ -717,13 +804,19 @@ class Pipeline(BaseModel):
                     self.summary.response = loaded_summary.response
                     self.summary.tier_attempts = loaded_summary.tier_attempts
                     self.summary.fallback_tier = loaded_summary.fallback_tier
-                    self.summary.target_fps = loaded_summary.target_fps
+                    self.summary.encoding = loaded_summary.encoding
+                    self.summary.fps = loaded_summary.fps
+                    self.summary.base_fps = loaded_summary.base_fps
                     logfire.debug(f"Loaded existing summary from {summary_file.name}")
                 else:
-                    tier, attempts, fps, exhausted = self._restore_failure_state(loaded_summary, summary_fallbacks)
+                    tier, attempts, fps, base_fps, encoding, exhausted = self._restore_failure_state(
+                        loaded_summary, summary_fallback_enabled, summary_max_runs
+                    )
                     self.summary.fallback_tier = tier
                     self.summary.tier_attempts = attempts
-                    self.summary.target_fps = fps
+                    self.summary.fps = fps
+                    self.summary.base_fps = base_fps
+                    self.summary.encoding = encoding
                     self.summary.exhausted = exhausted
                     if exhausted:
                         logfire.warning("Summary stage previously exhausted all retries and fallback tiers.")
@@ -735,7 +828,7 @@ class Pipeline(BaseModel):
         expected_summary_dump = _content_dump(self.summary.response) if self.summary_enabled else None
 
         for seg in self.segments:
-            yaml_stem = self._segment_yaml_stem(seg)
+            yaml_stem = self.segment_stem(seg)
             sub_file = self.job_dir / f"{yaml_stem}.subtitles.{self.subtitles_shortcode}.yaml"
             loaded_sub = SubtitlesJob.load(sub_file, self.validation_buffer_ms)
             if not self._checkpoint_matches(
@@ -755,7 +848,9 @@ class Pipeline(BaseModel):
                 seg.subtitles_response = loaded_sub.response
                 seg.subtitles_tier_attempts = loaded_sub.tier_attempts
                 seg.fallback_tier = loaded_sub.fallback_tier
-                seg.target_fps = loaded_sub.target_fps
+                seg.encoding = loaded_sub.encoding
+                seg.fps = loaded_sub.fps
+                seg.base_fps = loaded_sub.base_fps
 
                 if self.segment_needs_lyrics(seg):
                     lyr_file = self.job_dir / f"{yaml_stem}.lyrics.{self.lyrics_shortcode}.yaml"
@@ -781,13 +876,19 @@ class Pipeline(BaseModel):
                         seg.lyrics_response = loaded_lyr.response
                         seg.lyrics_tier_attempts = loaded_lyr.tier_attempts
                     else:
-                        _, attempts, _, exhausted = self._restore_failure_state(loaded_lyr, 0)
+                        _, attempts, _, _, _, exhausted = self._restore_failure_state(
+                            loaded_lyr, False, lyrics_max_runs
+                        )
                         seg.lyrics_tier_attempts = attempts
                         seg.lyrics_exhausted = exhausted
             else:
-                tier, attempts, fps, exhausted = self._restore_failure_state(loaded_sub, segment_fallbacks)
+                tier, attempts, fps, base_fps, encoding, exhausted = self._restore_failure_state(
+                    loaded_sub, segment_fallback_enabled, subtitles_max_runs
+                )
                 seg.fallback_tier = tier
-                seg.target_fps = fps
+                seg.fps = fps
+                seg.base_fps = base_fps
+                seg.encoding = encoding
                 seg.subtitles_tier_attempts = attempts
                 seg.subtitles_exhausted = exhausted
 
@@ -851,43 +952,103 @@ class Pipeline(BaseModel):
 
         return proxy_path
 
+    @staticmethod
+    def _record_keyframe_base_fps(state: MediaStageState, cfg: StageReencodeSettings) -> None:
+        """Populates base_fps for keyframes stages when recoverable from current FPS."""
+        if state.base_fps is None and state.fps is not None and state.fps > 0 and cfg.fps == "keyframes":
+            if state.encoding == "keyframes":
+                state.base_fps = float(state.fps)
+            elif state.fallback_tier > 0:
+                state.base_fps = float(state.fps) * (float(cfg.fallback.divisor) ** state.fallback_tier)
+
     async def _prepare_media_states(self) -> None:
-        """Evaluates media compression needs and validates existing encoded files against target FPS."""
+        """Evaluates media compression needs, validates existing encoded files, and probes missing FPS."""
+
+        async def _fill_missing_fps(
+            state: MediaStageState,
+            cfg: StageReencodeSettings,
+            source_path: Path,
+            seg: SegmentState | None,
+        ) -> None:
+            if state.fps is None:
+                if state.encoding == "audio":
+                    state.fps = 0.0
+                elif state.encoding == "raw":
+                    state.fps = await get_video_fps(source_path)
+                elif state.encoding == "keyframes":
+                    kf_path = self._reencoded_output_path("keyframes", seg)
+                    if kf_path.is_file():
+                        state.fps = await get_video_fps(kf_path)
+            self._record_keyframe_base_fps(state, cfg)
 
         async def _check_stage_media(
             state: MediaStageState,
             cfg: StageReencodeSettings,
             source_path: Path,
-            encoded_path: Path,
-            is_summary: bool = False,
+            seg: SegmentState | None = None,
         ) -> None:
-            desired_fps = _resolve_target_fps(state.target_fps, state.fallback_tier, cfg, source_path)
-            state.target_fps = desired_fps
-            if desired_fps is None:
+            is_summary = seg is None
+            desired_encoding, desired_fps = _resolve_stage_encoding(
+                state.encoding,
+                state.fps,
+                state.fallback_tier,
+                cfg,
+                source_path,
+            )
+            if desired_encoding == "audio" and state.fallback_tier == 0 and not await has_audio_stream(source_path):
+                logfire.warning(
+                    f"Cannot use audio-only (0 fps) for {source_path.name}: no audio stream found. Falling back to raw."
+                )
+                desired_encoding = "raw"
+                desired_fps = None
+
+            state.encoding = desired_encoding
+            if desired_encoding == "raw":
                 state.media_path = await self._link_raw_summary_proxy() if is_summary else source_path
                 state.media_ready = True
-            elif await is_valid_reencoded_file(
+                state.fps = desired_fps if desired_fps is not None else await get_video_fps(source_path)
+                return
+
+            encoded_path = self._reencoded_output_path(desired_encoding, seg)
+            if desired_encoding == "keyframes":
+                numeric_fps: float | None = None
+                validate_fps: float | Literal["keyframes"] = "keyframes"
+            elif desired_encoding == "audio":
+                numeric_fps = 0.0
+                validate_fps = 0.0
+            else:
+                assert desired_fps is not None
+                numeric_fps = float(desired_fps)
+                validate_fps = numeric_fps
+
+            valid, probed_fps = await validate_reencoded_file(
                 input_path=source_path,
                 output_path=encoded_path,
-                fps=desired_fps,
+                fps=validate_fps,
                 duration_tolerance_ms=int(cfg.tolerance.total_seconds() * 1000),
-            ):
+            )
+            if valid:
                 state.media_path = encoded_path
                 state.media_ready = True
+                state.fps = (
+                    (desired_fps if desired_fps is not None else probed_fps) if numeric_fps is None else numeric_fps
+                )
             else:
                 state.media_path = None
                 state.media_ready = False
+                state.fps = numeric_fps
+
+            self._record_keyframe_base_fps(state, cfg)
 
         if self.summary_enabled:
             if self.summary.response is not None or self.summary.exhausted:
                 self.summary.media_ready = True
+                await _fill_missing_fps(self.summary, self.reencode_settings.summary, self.raw_video_path, None)
             else:
                 await _check_stage_media(
                     self.summary,
                     self.reencode_settings.summary,
                     self.raw_video_path,
-                    self.job_dir / f"reencoded_summary_{self.media_tag}.mp4",
-                    is_summary=True,
                 )
 
         seg_cfg = self.reencode_settings.segment
@@ -895,12 +1056,13 @@ class Pipeline(BaseModel):
 
         async def _check_segment(seg: SegmentState) -> None:
             async with probe_sem:
-                out_p = self.job_dir / f"reencoded_{seg.raw_path.stem}.mp4"
                 if self._is_segment_ai_concluded(seg):
-                    seg.media_path = out_p if out_p.is_file() else seg.raw_path
+                    out_p = self._reencoded_output_path(seg.encoding, seg)
+                    seg.media_path = out_p if (seg.encoding != "raw" and out_p.is_file()) else seg.raw_path
                     seg.media_ready = True
+                    await _fill_missing_fps(seg, seg_cfg, seg.raw_path, seg)
                     return
-                await _check_stage_media(seg, seg_cfg, seg.raw_path, out_p)
+                await _check_stage_media(seg, seg_cfg, seg.raw_path, seg=seg)
 
         await asyncio.gather(*(_check_segment(seg) for seg in self.segments))
 
@@ -948,26 +1110,27 @@ class Pipeline(BaseModel):
         Returns:
             Path: Compressed proxy/segment path when ready, or raw media fallback.
         """
-        if isinstance(job, SummaryJob):
-            return self.summary.media_path or self.raw_video_path
-        if isinstance(job, (SubtitlesJob, LyricsJob)) and job.segment_index is not None:
-            seg = self.segments[job.segment_index]
-            return seg.media_path or seg.raw_path
+        if isinstance(job, AiJob):
+            state = self.get_stage_media_state(job.task_type, job.segment_index)
+            if isinstance(state, SegmentState):
+                return state.media_path or state.raw_path
+            if state is not None and state.media_path is not None:
+                return state.media_path
         return self.raw_video_path
 
-    def get_fallback_probe_paths(
+    def get_fallback_probe_spec(
         self,
         task_type: TaskType,
         segment_index: int | None = None,
-    ) -> tuple[Path, Path | None] | None:
-        """Returns (source_path, keyframe_media) if the next failure triggers keyframe FPS probing.
+    ) -> FallbackProbeSpec | None:
+        """Builds an off-lock FFprobe spec if the next failure triggers keyframe or audio checks.
 
         Args:
             task_type: AI stage about to record a non-retryable failure.
             segment_index: Zero-based segment index for segment stages. Defaults to None.
 
         Returns:
-            tuple[Path, Path | None] | None: Paths to probe outside coordinator locks, or None.
+            FallbackProbeSpec | None: Probe specification to execute outside coordinator locks, or None.
         """
         if task_type == TaskType.SUMMARY:
             seg = None
@@ -976,18 +1139,34 @@ class Pipeline(BaseModel):
         else:
             return None
 
-        media_state, cfg, source_path, _, attempts, concluded = self._fallback_stage_context(task_type, seg)
-        if concluded or attempts + 1 < self.retry_settings.maxruns:
+        ctx = self._fallback_stage_context(task_type, seg)
+        max_runs = self.get_retry_settings(task_type).maxruns
+        if ctx.concluded or ctx.tier_attempts + 1 < max_runs or not ctx.cfg.fallback.enabled:
             return None
-        if media_state.fallback_tier != 0 or cfg.fallback.attempts <= 0 or cfg.fps != "keyframes":
+        if ctx.state.encoding == "audio":
             return None
 
-        keyframe_media = (
-            media_state.media_path
-            if media_state.target_fps == "keyframes" and media_state.media_path is not None
-            else None
+        known_base = _resolve_known_base_fps(
+            ctx.cfg,
+            ctx.state.fallback_tier,
+            ctx.state.encoding,
+            ctx.state.fps,
         )
-        return source_path, keyframe_media
+        if known_base is None:
+            keyframe_media = (
+                ctx.state.media_path if ctx.state.encoding == "keyframes" and ctx.state.media_path is not None else None
+            )
+            return FallbackProbeSpec(
+                source_path=ctx.source_path,
+                keyframe_media=keyframe_media,
+                probe_keyframe_fps=True,
+                probe_audio=True,
+            )
+
+        if (known_base / float(ctx.cfg.fallback.divisor)) < ctx.cfg.fallback.minfps:
+            return FallbackProbeSpec(source_path=ctx.source_path, probe_audio=True)
+
+        return None
 
     def _build_reencode_job(
         self,
@@ -1014,17 +1193,23 @@ class Pipeline(BaseModel):
         Returns:
             ReencodeJob: Configured FFmpeg re-encoding job.
         """
-        assert media_state.target_fps is not None
+        if media_state.encoding == "keyframes":
+            target_fps: float | Literal["keyframes"] = "keyframes"
+        elif media_state.encoding == "audio":
+            target_fps = 0.0
+        else:
+            assert media_state.fps is not None
+            target_fps = float(media_state.fps)
+
         return ReencodeJob(
             name=name,
             input_file=input_file,
             output_file=output_file,
-            fps=media_state.target_fps,
+            fps=target_fps,
             height=cfg.height,
             bitrate=int(cfg.bitrate),
             duration_tolerance_ms=int(cfg.tolerance.total_seconds() * 1000),
             encoder=self.reencode_settings.encoder,
-            keyframe_only=cfg.fps == "keyframes",
             segment_index=segment_index,
             is_summary_proxy=is_summary_proxy,
             fallback_tier=media_state.fallback_tier,
@@ -1051,14 +1236,16 @@ class Pipeline(BaseModel):
                 agentic_video=self.summary_config.agentic,
                 tier_attempts=self.summary.tier_attempts,
                 fallback_tier=self.summary.fallback_tier,
-                target_fps=self.summary.target_fps,
+                fps=self.summary.fps,
+                base_fps=self.summary.base_fps,
+                encoding=self.summary.encoding,
                 exhausted=self.summary.exhausted,
                 response=self.summary.response,
             )
 
         assert seg is not None
         common_seg: dict[str, Any] = {
-            "name": self._segment_yaml_stem(seg),
+            "name": self.segment_stem(seg),
             "video_duration_ms": seg.duration_ms,
             "media_tag": self.media_tag,
             "segment_offset_ms": seg.offset_ms,
@@ -1066,7 +1253,9 @@ class Pipeline(BaseModel):
             "user_context": self.user_context,
             "segment_index": seg.index,
             "fallback_tier": seg.fallback_tier,
-            "target_fps": seg.target_fps,
+            "fps": seg.fps,
+            "base_fps": seg.base_fps,
+            "encoding": seg.encoding,
         }
 
         if task_type == TaskType.SUBTITLES:
@@ -1114,13 +1303,13 @@ class Pipeline(BaseModel):
             and self.summary.response is None
             and not self.summary.exhausted
             and not self.summary.media_ready
-            and self.summary.target_fps is not None
+            and self.summary.encoding != "raw"
         ):
             jobs.append(
                 self._build_reencode_job(
                     name="summary_proxy",
                     input_file=self.raw_video_path,
-                    output_file=self.job_dir / f"reencoded_summary_{self.media_tag}.mp4",
+                    output_file=self._reencoded_output_path(self.summary.encoding),
                     media_state=self.summary,
                     cfg=self.reencode_settings.summary,
                     is_summary_proxy=True,
@@ -1130,12 +1319,12 @@ class Pipeline(BaseModel):
         # 2. Segment re-encode jobs (Priority 2, normal segment index order)
         seg_cfg = self.reencode_settings.segment
         for seg in self.segments:
-            if not self._is_segment_ai_concluded(seg) and not seg.media_ready and seg.target_fps is not None:
+            if not self._is_segment_ai_concluded(seg) and not seg.media_ready and seg.encoding != "raw":
                 jobs.append(
                     self._build_reencode_job(
-                        name=f"{self._segment_yaml_stem(seg)}_reencode",
+                        name=f"{self.segment_stem(seg)}_reencode",
                         input_file=seg.raw_path,
-                        output_file=self.job_dir / f"reencoded_{seg.raw_path.stem}.mp4",
+                        output_file=self._reencoded_output_path(seg.encoding, seg),
                         media_state=seg,
                         cfg=seg_cfg,
                         is_summary_proxy=False,
@@ -1174,7 +1363,7 @@ class Pipeline(BaseModel):
             return
 
         assert seg is not None
-        yaml_stem = self._segment_yaml_stem(seg)
+        yaml_stem = self.segment_stem(seg)
         if task_type == TaskType.SUBTITLES:
             job.save(self.job_dir / f"{yaml_stem}.subtitles.{self.subtitles_shortcode}.yaml")
         elif task_type == TaskType.LYRICS:
@@ -1186,37 +1375,48 @@ class Pipeline(BaseModel):
         seg: SegmentState | None = None,
         log_context: str | None = None,
         fallback_base_fps: float | None = None,
+        has_audio: bool | None = None,
     ) -> FailureOutcome:
-        """Advances a stage to the next fallback FPS tier or marks it exhausted, persisting to disk.
+        """Advances a stage to the next fallback FPS tier (down to audio-only) or marks it exhausted.
 
         Args:
             task_type: Target AI stage (SUMMARY or SUBTITLES).
             seg: Target segment state when task_type is SUBTITLES. Defaults to None.
             log_context: Optional failure threshold description to log. Defaults to None.
             fallback_base_fps: Optional pre-probed base FPS for tier-0 keyframes fallback. Defaults to None.
+            has_audio: Optional pre-probed audio-stream presence flag. Defaults to None.
 
         Returns:
             FailureOutcome: Resulting state transition.
         """
-        media_state, cfg, source_path, label, tier_attempts, _ = self._fallback_stage_context(task_type, seg)
+        ctx = self._fallback_stage_context(task_type, seg)
         is_summary = task_type == TaskType.SUMMARY
-        current_tier = media_state.fallback_tier
-        current_target = media_state.target_fps
-        existing_media = media_state.media_path
+        current_tier = ctx.state.fallback_tier
+        current_encoding = ctx.state.encoding
+        current_fps = ctx.state.fps
+        existing_media = ctx.state.media_path
+        max_runs = self.get_retry_settings(task_type).maxruns
 
-        if current_tier < cfg.fallback.attempts:
-            next_fps = await _compute_next_fallback_fps(
-                cfg=cfg,
+        next_fps: float | None = None
+        if ctx.cfg.fallback.enabled and current_encoding != "audio":
+            next_fps, tier0_base = await _compute_next_fallback_fps(
+                cfg=ctx.cfg,
                 current_tier=current_tier,
-                current_target=current_target,
+                current_encoding=current_encoding,
+                current_fps=current_fps,
                 existing_media=existing_media,
-                source_path=source_path,
+                source_path=ctx.source_path,
                 probed_base_fps=fallback_base_fps,
+                has_audio=has_audio,
             )
+            if ctx.state.base_fps is None and ctx.cfg.fps == "keyframes":
+                ctx.state.base_fps = tier0_base
+
+        if next_fps is not None:
             # Remove stale compressed output so the next fallback tier always encodes cleanly
             if (
                 existing_media is not None
-                and existing_media != source_path
+                and existing_media != ctx.source_path
                 and existing_media.name.startswith("reencoded_")
                 and existing_media.is_file()
             ):
@@ -1226,10 +1426,12 @@ class Pipeline(BaseModel):
                     pass
 
             next_tier = current_tier + 1
-            media_state.fallback_tier = next_tier
-            media_state.target_fps = next_fps
-            media_state.media_path = None
-            media_state.media_ready = False
+            next_encoding: EncodingMode = "audio" if next_fps == 0 else "reencoded"
+            ctx.state.fallback_tier = next_tier
+            ctx.state.encoding = next_encoding
+            ctx.state.fps = float(next_fps)
+            ctx.state.media_path = None
+            ctx.state.media_ready = False
             if is_summary:
                 self.summary.tier_attempts = 0
             else:
@@ -1238,11 +1440,13 @@ class Pipeline(BaseModel):
 
             self._save_checkpoint(task_type, seg)
             if log_context:
-                logfire.warning(f"{label} {log_context}; falling back to {next_fps:.4g} fps (tier {next_tier}).")
+                target_desc = "0 fps (audio-only)" if next_encoding == "audio" else f"{next_fps:.4g} fps"
+                logfire.warning(f"{ctx.label} {log_context}; falling back to {target_desc} (tier {next_tier}).")
             return FailureOutcome(
                 action="fallback_reencode",
                 fallback_tier=next_tier,
-                target_fps=next_fps,
+                fps=float(next_fps),
+                encoding=next_encoding,
                 tier_attempts=0,
             )
 
@@ -1255,20 +1459,22 @@ class Pipeline(BaseModel):
         self._save_checkpoint(task_type, seg)
         if log_context:
             suffix = " Aborting." if is_summary else ""
-            logfire.error(f"{label} exhausted all {self.retry_settings.maxruns} run(s) across all FPS tiers.{suffix}")
+            logfire.error(f"{ctx.label} exhausted all {max_runs} run(s) across all FPS tiers.{suffix}")
         return FailureOutcome(
             action="exhausted",
             fallback_tier=current_tier,
-            target_fps=_float_fps(current_target),
-            tier_attempts=tier_attempts,
+            fps=current_fps,
+            encoding=current_encoding,
+            tier_attempts=ctx.tier_attempts,
         )
 
-    def complete_reencode(self, job: ReencodeJob, media_path: Path) -> None:
+    def complete_reencode(self, job: ReencodeJob, media_path: Path, fps: float | None = None) -> None:
         """Marks a summary proxy or segment re-encode job complete and unlocks downstream AI work.
 
         Args:
             job: Completed ReencodeJob instance.
             media_path: Resulting media file path.
+            fps: Optional probed output framerate in FPS (0.0 for audio-only). Defaults to None.
         """
         media_state: MediaStageState | None = (
             self.summary
@@ -1278,6 +1484,12 @@ class Pipeline(BaseModel):
         if media_state is not None:
             media_state.media_path = media_path
             media_state.media_ready = True
+            if fps is not None:
+                media_state.fps = fps
+                if job.fps == "keyframes" and fps > 0:
+                    media_state.base_fps = fps
+            elif job.fps != "keyframes":
+                media_state.fps = float(job.fps)
 
     async def fail_reencode(self, job: ReencodeJob) -> FailureOutcome:
         """Handles a failed FFmpeg re-encode job.
@@ -1304,41 +1516,14 @@ class Pipeline(BaseModel):
             return FailureOutcome(action="ignored")
 
         if job.fallback_tier == 0:
+            raw_source = self.raw_video_path if job.is_summary_proxy else job.input_file
             media_state.media_path = await self._link_raw_summary_proxy() if job.is_summary_proxy else job.input_file
             media_state.media_ready = True
-            media_state.target_fps = None
+            media_state.encoding = "raw"
+            media_state.fps = await get_video_fps(raw_source)
             return FailureOutcome(action="retry")
 
         return await self._advance_or_exhaust_stage(task_type, seg=seg)
-
-    def _commit_stage_checkpoint(
-        self,
-        state: SummaryState | SegmentState,
-        resp_attr: str,
-        exhausted_attr: str,
-        resp: BaseModel,
-        task_type: TaskType,
-        seg: SegmentState | None = None,
-    ) -> None:
-        """Commits a validated AI response and persists its YAML checkpoint with rollback on failure.
-
-        Args:
-            state: Target SummaryState or SegmentState instance.
-            resp_attr: Attribute name holding the response object.
-            exhausted_attr: Attribute name holding the exhausted flag.
-            resp: Validated AI response model.
-            task_type: Completed AI stage type.
-            seg: Segment state for segment stages. Defaults to None.
-        """
-        prev = (getattr(state, resp_attr), getattr(state, exhausted_attr))
-        setattr(state, resp_attr, resp)
-        setattr(state, exhausted_attr, False)
-        try:
-            self._save_checkpoint(task_type, seg)
-        except Exception:
-            setattr(state, resp_attr, prev[0])
-            setattr(state, exhausted_attr, prev[1])
-            raise
 
     def complete_ai_task(
         self,
@@ -1386,20 +1571,28 @@ class Pipeline(BaseModel):
         resp = (
             result_data if isinstance(result_data, resp_cls) else resp_cls.model_validate(result_data, context=val_ctx)
         )
-        self._commit_stage_checkpoint(state, resp_attr, exhausted_attr, resp, task_type, seg)
+        prev = (getattr(state, resp_attr), getattr(state, exhausted_attr))
+        setattr(state, resp_attr, resp)
+        setattr(state, exhausted_attr, False)
+        try:
+            self._save_checkpoint(task_type, seg)
+        except Exception:
+            setattr(state, resp_attr, prev[0])
+            setattr(state, exhausted_attr, prev[1])
+            raise
 
     def complete_job(self, job: BaseJob, result_data: Any) -> None:
         """Completes a typed Job instance returned by get_pending_jobs().
 
         Args:
             job: Executed BaseJob subclass instance.
-            result_data: Resulting Path (for ReencodeJob) or AI response payload.
+            result_data: Resulting ReencodeResult (for ReencodeJob) or AI response payload.
 
         Raises:
             TypeError: If job is an unsupported BaseJob subclass.
         """
         if isinstance(job, ReencodeJob):
-            self.complete_reencode(job, Path(result_data))
+            self.complete_reencode(job, result_data.path, fps=result_data.fps)
         elif isinstance(job, AiJob):
             self.complete_ai_task(job.task_type, result_data, segment_index=job.segment_index)
         else:
@@ -1428,6 +1621,7 @@ class Pipeline(BaseModel):
         task_type: TaskType,
         segment_index: int | None = None,
         fallback_base_fps: float | None = None,
+        has_audio: bool | None = None,
     ) -> FailureOutcome:
         """Records a non-retryable AI failure, advancing to fallback FPS or marking exhausted.
 
@@ -1435,6 +1629,7 @@ class Pipeline(BaseModel):
             task_type: AI stage that encountered a non-retryable failure.
             segment_index: Zero-based segment index for SUBTITLES or LYRICS. Defaults to None.
             fallback_base_fps: Optional pre-probed base FPS for tier-0 keyframes fallback. Defaults to None.
+            has_audio: Optional pre-probed audio-stream presence flag. Defaults to None.
 
         Returns:
             FailureOutcome: State transition indicating whether to retry, re-encode at lower FPS, or exhaust.
@@ -1442,7 +1637,7 @@ class Pipeline(BaseModel):
         Raises:
             ValueError: If segment_index is missing for a segment task.
         """
-        max_runs = self.retry_settings.maxruns
+        max_runs = self.get_retry_settings(task_type).maxruns
         seg: SegmentState | None = None
         if task_type in (TaskType.SUBTITLES, TaskType.LYRICS):
             if segment_index is None:
@@ -1454,36 +1649,37 @@ class Pipeline(BaseModel):
             if seg.lyrics_response is not None or seg.lyrics_exhausted:
                 return FailureOutcome(action="ignored")
             seg.lyrics_tier_attempts += 1
-            target_fps = _float_fps(seg.target_fps)
             if seg.lyrics_tier_attempts >= max_runs:
                 seg.lyrics_exhausted = True
                 self._save_checkpoint(TaskType.LYRICS, seg)
                 logfire.error(
-                    f"Lyrics for '{self._segment_yaml_stem(seg)}' exhausted all {max_runs} run(s); "
+                    f"Lyrics for '{self.segment_stem(seg)}' exhausted all {max_runs} run(s); "
                     "emitting error in refined SRT while preserving raw subtitles."
                 )
                 return FailureOutcome(
                     action="exhausted",
                     fallback_tier=seg.fallback_tier,
-                    target_fps=target_fps,
+                    fps=seg.fps,
+                    encoding=seg.encoding,
                     tier_attempts=seg.lyrics_tier_attempts,
                 )
             self._save_checkpoint(TaskType.LYRICS, seg)
             return FailureOutcome(
                 action="retry",
                 fallback_tier=seg.fallback_tier,
-                target_fps=target_fps,
+                fps=seg.fps,
+                encoding=seg.encoding,
                 tier_attempts=seg.lyrics_tier_attempts,
             )
 
         if task_type not in (TaskType.SUMMARY, TaskType.SUBTITLES):
             return FailureOutcome(action="ignored")
 
-        media_state, _, _, _, prev_attempts, concluded = self._fallback_stage_context(task_type, seg)
-        if concluded:
+        ctx = self._fallback_stage_context(task_type, seg)
+        if ctx.concluded:
             return FailureOutcome(action="ignored")
 
-        tier_attempts = prev_attempts + 1
+        tier_attempts = ctx.tier_attempts + 1
         if task_type == TaskType.SUMMARY:
             self.summary.tier_attempts = tier_attempts
         else:
@@ -1496,13 +1692,15 @@ class Pipeline(BaseModel):
                 seg=seg,
                 log_context=f"reached {max_runs} non-retryable failure(s)",
                 fallback_base_fps=fallback_base_fps,
+                has_audio=has_audio,
             )
 
         self._save_checkpoint(task_type, seg)
         return FailureOutcome(
             action="retry",
-            fallback_tier=media_state.fallback_tier,
-            target_fps=_float_fps(media_state.target_fps),
+            fallback_tier=ctx.state.fallback_tier,
+            fps=ctx.state.fps,
+            encoding=ctx.state.encoding,
             tier_attempts=tier_attempts,
         )
 
@@ -1530,6 +1728,8 @@ class Pipeline(BaseModel):
         else:
             search_dump = {"tools": self.search_tools}
 
+        retry_exclude = None if self.retry_settings.models else {"models": True}
+
         return {
             "ai": {
                 "model_summary": self.summary_config.model if self.summary_enabled else None,
@@ -1546,38 +1746,9 @@ class Pipeline(BaseModel):
             },
             "reencode": self.reencode_settings.model_dump(mode="json"),
             "split": self.split_settings.model_dump(mode="json"),
-            "retry": self.retry_settings.model_dump(mode="json"),
+            "retry": self.retry_settings.model_dump(mode="json", exclude=retry_exclude),
             "context": self.user_context,
         }
-
-    def write_nfo(
-        self,
-        output_dir: Path | None = None,
-        filename_stem: str | None = None,
-    ) -> Path | None:
-        """Writes a Jellyfin-compatible .nfo metadata file from the Phase 1 global summary.
-
-        Args:
-            output_dir: Destination directory for the .nfo file. Defaults to job_dir.
-            filename_stem: Base filename stem for the .nfo output. Defaults to self.filename_stem.
-
-        Returns:
-            Path | None: Path to the written .nfo file, or None if summary data is unavailable.
-        """
-        if self.summary.response is None:
-            logfire.warning(f"Skipping .nfo generation for '{self.video_id}': global summary is unavailable.")
-            return None
-
-        target_dir = output_dir if output_dir is not None else self.job_dir
-        stem = filename_stem if filename_stem is not None else self.filename_stem
-        nfo_path = target_dir / f"{stem}.nfo"
-
-        xml_content = _build_nfo_xml(
-            summary=self.summary.response,
-            title=self.title if self.source_type == "youtube" else None,
-        )
-        atomic_write_text(nfo_path, xml_content)
-        return nfo_path
 
     def finalize(
         self,

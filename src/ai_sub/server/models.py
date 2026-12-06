@@ -8,7 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 from ai_sub.config import RetrySettings
 from ai_sub.pipeline import Pipeline
@@ -26,8 +26,6 @@ class TaskStatus(str, Enum):
 
 class ServerTask(BaseModel):
     """Tracks worker lease state and routing metadata for an active pipeline task."""
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     task_id: str = Field(description="Unique task identifier across all pipelines.")
     task_type: TaskType = Field(description="Type of task (summary, subtitles, or lyrics).")
@@ -76,7 +74,7 @@ class ServerTask(BaseModel):
             "user_context": pipeline.user_context,
             "search_tools": search_tools,
             "validation_buffer": validation_buffer,
-            "retry": retry,
+            "retry": retry.resolve_for_model(self.model),
         }
 
         if self.task_type == TaskType.SUMMARY:
@@ -84,6 +82,9 @@ class ServerTask(BaseModel):
                 video_duration_ms=pipeline.duration_ms,
                 agentic_video=pipeline.summary_config.agentic,
                 service_tier=pipeline.summary_config.tier,
+                fps=pipeline.summary.fps,
+                encoding=pipeline.summary.encoding,
+                fallback_tier=pipeline.summary.fallback_tier,
                 **common,
             )
 
@@ -92,6 +93,9 @@ class ServerTask(BaseModel):
         common["video_duration_ms"] = seg.duration_ms
         common["segment_offset_ms"] = seg.offset_ms
         common["global_summary"] = pipeline.summary.response
+        common["fps"] = seg.fps
+        common["encoding"] = seg.encoding
+        common["fallback_tier"] = seg.fallback_tier
 
         if self.task_type == TaskType.SUBTITLES:
             return TaskClaimResponse(

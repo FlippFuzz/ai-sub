@@ -33,6 +33,7 @@ from ai_sub.jobs import (
     SummaryJob,
     WorkerContext,
 )
+from ai_sub.nfo import write_nfo
 from ai_sub.pipeline import Pipeline
 from ai_sub.search import BaseSearchProvider, create_search_providers, order_lyrics_providers
 from ai_sub.standalone_config import StandaloneSettings
@@ -158,7 +159,7 @@ async def _run_job(
                 executor=executor,
                 media_path=pipeline.get_job_media_path(job),
                 search_providers=providers,
-                retry_settings=pipeline.retry_settings,
+                retry_settings=pipeline.get_retry_settings(job.task_type),
                 validation_buffer_ms=pipeline.validation_buffer_ms,
             )
             return job, await job.execute(ctx), None
@@ -198,9 +199,9 @@ async def run_pipeline(settings: StandaloneSettings) -> AiSubResult:
         sum_reencode = settings.reencode.summary
         seg_reencode = settings.reencode.segment
         reencode_possible = bool(
-            (use_summary and (sum_reencode.threshold > 0 or sum_reencode.fallback.attempts > 0))
-            or seg_reencode.threshold > 0
-            or seg_reencode.fallback.attempts > 0
+            (use_summary and ((sum_reencode.threshold > 0 and sum_reencode.fps != 0) or sum_reencode.fallback.enabled))
+            or (seg_reencode.threshold > 0 and seg_reencode.fps != 0)
+            or seg_reencode.fallback.enabled
         )
         if reencode_possible:
             _, _, encoder = await init_ffmpeg_engine(settings.reencode.encoder)
@@ -257,7 +258,7 @@ async def run_pipeline(settings: StandaloneSettings) -> AiSubResult:
             )
 
             total_chunks = len(pipeline.segments)
-            segment_reencode_active = any(seg.target_fps is not None for seg in pipeline.segments)
+            segment_reencode_active = any(seg.encoding != "raw" for seg in pipeline.segments)
             with progress:
                 summary_tid: TaskID | None = progress.add_task("[yellow]Summary", total=1) if use_summary else None
                 reencode_tid: TaskID | None = (
@@ -417,7 +418,7 @@ async def run_pipeline(settings: StandaloneSettings) -> AiSubResult:
             logfire.info(f"Subtitles written to {g.name}")
 
         if settings.nfo and use_summary:
-            if nfo_path := pipeline.write_nfo(output_dir=out_dir, filename_stem=input_video_path.stem):
+            if nfo_path := write_nfo(pipeline, output_dir=out_dir, filename_stem=input_video_path.stem):
                 logfire.info(f"NFO written to {nfo_path.name}")
 
         if not pipeline.is_done():

@@ -15,21 +15,22 @@ import yaml
 from pydantic import (
     BaseModel,
     BeforeValidator,
-    ConfigDict,
     Field,
+    NonNegativeFloat,
     NonNegativeInt,
-    PositiveFloat,
     PositiveInt,
     ValidationError,
 )
 
-from ai_sub.config import RetrySettings, ServiceTier, atomic_write_text
+from ai_sub.config import RetryPolicy, ServiceTier, atomic_write_text
 
 if TYPE_CHECKING:
     from ai_sub.gemini_executor import GeminiExecutor
     from ai_sub.search.search_base import BaseSearchProvider
 
 T = TypeVar("T", bound=BaseModel)
+
+EncodingMode = Literal["raw", "keyframes", "reencoded", "audio"]
 
 
 class TaskType(str, Enum):
@@ -223,6 +224,7 @@ def build_user_prompt(
     segment_duration_ms: int = 0,
     include_local_timecode_note: bool = False,
     extra_sections: Sequence[tuple[str, Any]] = (),
+    audio_only: bool = False,
 ) -> str:
     """Assembles an XML-sectioned user prompt from common pipeline inputs.
 
@@ -235,6 +237,7 @@ def build_user_prompt(
         include_local_timecode_note: Whether to include local-timecode instructions inside the window tag.
             Defaults to False.
         extra_sections: Additional (tag, content_or_model) pairs appended after global summary. Defaults to ().
+        audio_only: Whether the media input is audio-only without video frames. Defaults to False.
 
     Returns:
         str: Formatted user prompt string.
@@ -247,6 +250,15 @@ def build_user_prompt(
         parts.append(f"</{tag}>")
 
     _append("task", *task_lines)
+
+    if audio_only:
+        _append(
+            "audio_only_mode",
+            "Only the audio track is provided (0 FPS fallback; no video frames are present).",
+            "Ignore system instructions referring to video frames, agentic video exploration, visual cues,",
+            "and unread on-screen text tags ([Sign: ...], [Title: ...], [Text: ...]).",
+            "Rely strictly on the audio stream alongside any context, summary, or search tools provided.",
+        )
 
     if segment_duration_ms > 0:
         start_tc = format_ms_timestamp(segment_offset_ms, include_hours=True)
@@ -292,14 +304,12 @@ class WorkerContext:
     executor: GeminiExecutor
     media_path: Path
     search_providers: list[BaseSearchProvider] = field(default_factory=list)
-    retry_settings: RetrySettings | None = None
+    retry_settings: RetryPolicy | None = None
     validation_buffer_ms: int = 2000
 
 
 class BaseJob(BaseModel):
     """Base class for all pipeline execution tasks."""
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     name: str = Field(
         description="Unique name identifier for this job (e.g., 'part_001' or 'summary').",
@@ -331,6 +341,18 @@ class AiJob(BaseJob):
         default=None,
         description="Segment index if applicable.",
     )
+    fps: NonNegativeFloat | None = Field(
+        default=None,
+        description="Active media framerate in FPS (0.0 for audio-only), or None if not yet probed.",
+    )
+    base_fps: NonNegativeFloat | None = Field(
+        default=None,
+        description="Initial tier-0 keyframe/base FPS preserved across fallback steps.",
+    )
+    encoding: EncodingMode = Field(
+        default="raw",
+        description="Active media encoding mode ('raw', 'keyframes', 'reencoded', or 'audio').",
+    )
     fallback_tier: NonNegativeInt = Field(
         default=0,
         description="Fallback re-encoding tier index (0 = initial run, 1+ = fallback FPS tier).",
@@ -338,10 +360,6 @@ class AiJob(BaseJob):
     tier_attempts: NonNegativeInt = Field(
         default=0,
         description="Non-retryable failure attempts recorded at the current FPS tier.",
-    )
-    target_fps: PositiveFloat | Literal["keyframes"] | None = Field(
-        default=None,
-        description="Active FPS or 'keyframes' target for this job, or None if using raw media.",
     )
     exhausted: bool = Field(
         default=False,

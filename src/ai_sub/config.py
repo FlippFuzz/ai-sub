@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
+import logfire
 from annotated_types import Ge, Gt
 from dotenv import dotenv_values
 from logfire import LevelName
@@ -23,6 +24,7 @@ from pydantic import (
     ConfigDict,
     Field,
     HttpUrl,
+    NonNegativeFloat,
     NonNegativeInt,
     PositiveFloat,
     PositiveInt,
@@ -70,8 +72,28 @@ def _get_env_value(*names: str) -> str | None:
     return None
 
 
+def _normalize_model_name(val: Any) -> Any:
+    """Normalizes a model identifier string by stripping whitespace and lowercasing.
+
+    Args:
+        val: Raw model identifier input.
+
+    Returns:
+        Any: Normalized lowercase model string, or original non-string value for Pydantic validation.
+
+    Raises:
+        ValueError: If val is a blank or whitespace-only string.
+    """
+    if isinstance(val, str):
+        cleaned = val.strip().lower()
+        if not cleaned:
+            raise ValueError("Model name must not be empty.")
+        return cleaned
+    return val
+
+
 def _parse_string_list(val: Any) -> list[str] | Any:
-    """Parses a list of strings from a Python list, JSON array, or comma-separated string.
+    """Parses a list of strings from None, a Python list, JSON array, or comma-separated string.
 
     Args:
         val: Raw input value from environment variable, CLI, or YAML.
@@ -79,6 +101,8 @@ def _parse_string_list(val: Any) -> list[str] | Any:
     Returns:
         list[str] | Any: Normalized list of strings or unparsed raw input.
     """
+    if val is None:
+        return []
     if isinstance(val, str):
         v = val.strip()
         if v.startswith("[") and v.endswith("]"):
@@ -116,13 +140,36 @@ def _parse_list_items(val: Any, transform: Callable[[str], Any]) -> list[Any] | 
     return [transform(item) for item in parsed] if isinstance(parsed, list) else parsed
 
 
+ModelName = Annotated[str, BeforeValidator(_normalize_model_name)]
+ModelNameList = Annotated[list[ModelName], NoDecode, BeforeValidator(_parse_string_list)]
 StringList = Annotated[list[str], NoDecode, BeforeValidator(_parse_string_list)]
 SearchToolList = Annotated[list[SearchTool], NoDecode, BeforeValidator(lambda val: _parse_list_items(val, str.lower))]
 PathList = Annotated[list[Path], NoDecode, BeforeValidator(lambda val: _parse_list_items(val, Path))]
 
 
+def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Deep-merges an override dict onto base defaults, ignoring None override entries.
+
+    Args:
+        base: Parent default dictionary.
+        override: Child override dictionary.
+
+    Returns:
+        dict[str, Any]: Combined dictionary preserving parent defaults for omitted or None keys.
+    """
+    merged = dict(base)
+    for k, v in override.items():
+        if v is None:
+            continue
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_dicts(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
 def merge_section_defaults(val: Any, section_defaults: dict[str, dict[str, Any]]) -> Any:
-    """Strips None section entries and merges partial dicts with section-specific defaults.
+    """Strips None section entries and deep-merges partial dicts with section-specific defaults.
 
     Args:
         val: Raw input mapping before Pydantic validation.
@@ -140,8 +187,50 @@ def merge_section_defaults(val: Any, section_defaults: dict[str, dict[str, Any]]
             if raw_section is None:
                 updated.pop(field_name)
             elif isinstance(raw_section, dict):
-                updated[field_name] = {**defaults, **raw_section}
+                updated[field_name] = _deep_merge_dicts(defaults, raw_section)
     return updated
+
+
+def _merge_model_overrides(val: Any, inherited_keys: tuple[str, ...]) -> Any:
+    """Normalizes per-model mapping keys and inherits parent defaults into each model entry.
+
+    Args:
+        val: Raw input dictionary before Pydantic validation.
+        inherited_keys: Parent field names propagated as defaults into each entry under 'models'.
+
+    Returns:
+        Any: Normalized dictionary with merged per-model entries, or original input.
+
+    Raises:
+        ValueError: If any model key in 'models' is blank or duplicates another after normalization.
+    """
+    if not isinstance(val, dict) or "models" not in val:
+        return val
+
+    raw_models = val["models"]
+    if raw_models is None:
+        return {**val, "models": {}}
+    if not isinstance(raw_models, dict):
+        return val
+
+    base_defaults = {k: val[k] for k in inherited_keys if k in val and val[k] is not None}
+    normalized_models: dict[str, Any] = {}
+
+    for raw_key, raw_entry in raw_models.items():
+        clean_key = str(raw_key).strip().lower()
+        if not clean_key:
+            raise ValueError("Model override key in 'models' must not be empty.")
+        if clean_key in normalized_models:
+            raise ValueError(f"Duplicate model key '{clean_key}' in 'models'.")
+
+        if raw_entry is None:
+            normalized_models[clean_key] = _deep_merge_dicts(base_defaults, {})
+        elif isinstance(raw_entry, dict):
+            normalized_models[clean_key] = _deep_merge_dicts(base_defaults, raw_entry)
+        else:
+            normalized_models[clean_key] = raw_entry
+
+    return {**val, "models": normalized_models}
 
 
 class BaseConfigModel(BaseModel):
@@ -277,6 +366,33 @@ def atomic_write_text(path: Path, content: str) -> None:
                 pass
 
 
+def load_json_dict(path: Path, *, warn: bool = False) -> dict[str, Any] | None:
+    """Reads a JSON file and returns its dictionary payload, or None if missing or invalid.
+
+    Args:
+        path: Source JSON file path.
+        warn: Whether to log a warning if an existing file cannot be parsed as a JSON object.
+            Defaults to False.
+
+    Returns:
+        dict[str, Any] | None: Parsed dictionary, or None if absent, unreadable, or not a JSON object.
+    """
+    if not path.is_file():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        if warn:
+            logfire.warning(f"Failed to read JSON file {path.name}: {e}")
+        return None
+    if not isinstance(data, dict):
+        if warn:
+            logfire.warning(f"Expected JSON object in {path.name}, got {type(data).__name__}.")
+        return None
+    return data
+
+
 class LoggingSettings(BaseConfigModel):
     """Telemetry and console logging configuration."""
 
@@ -292,6 +408,21 @@ class LoggingSettings(BaseConfigModel):
         default=True,
         description="Whether to scrub sensitive API keys and secrets from logs.",
     )
+    token: SecretStr | None = Field(
+        default=None,
+        description="Logfire write token.",
+    )
+
+    @model_validator(mode="after")
+    def _apply_env_fallbacks(self) -> Self:
+        """Populates unprefixed Logfire write token from environment variables or .env when unset.
+
+        Returns:
+            Self: Validated instance.
+        """
+        if self.token is None and (val := _get_env_value("LOGFIRE_TOKEN")):
+            self.token = SecretStr(val)
+        return self
 
 
 class StorageSettings(BaseConfigModel):
@@ -379,8 +510,8 @@ class BackoffSettings(BaseConfigModel):
         return min(self.maxwait.total_seconds(), effective) + random.uniform(0, 1)
 
 
-class RetrySettings(BaseConfigModel):
-    """Retry parameters for retryable API failures, output validation, and cross-run limits."""
+class RetryPolicy(BaseConfigModel):
+    """Resolved retry parameters for API turns, output validation, and cross-run limits."""
 
     perturn: NonNegativeInt = Field(
         default=5,
@@ -398,6 +529,47 @@ class RetrySettings(BaseConfigModel):
         default_factory=BackoffSettings,
         description="Exponential backoff settings for API and validation retries.",
     )
+
+
+class RetrySettings(RetryPolicy):
+    """Top-level retry policy with optional per-model overrides inheriting defaults."""
+
+    models: dict[str, RetryPolicy] = Field(
+        default_factory=dict,
+        description="Optional per-model retry overrides inheriting unspecified fields from top-level defaults.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _merge_model_retries(cls, val: Any) -> Any:
+        """Normalizes model keys and inherits top-level retry defaults into per-model policies.
+
+        Args:
+            val: Raw input dictionary before validation.
+
+        Returns:
+            Any: Normalized dictionary with per-model retry defaults merged.
+        """
+        return _merge_model_overrides(val, ("perturn", "validation", "maxruns", "backoff"))
+
+    def resolve_for_model(self, model_name: str) -> RetryPolicy:
+        """Resolves the effective retry policy for a Gemini model, falling back to top-level defaults.
+
+        Args:
+            model_name: Gemini model identifier.
+
+        Returns:
+            RetryPolicy: Resolved retry policy for the target model.
+        """
+        clean = model_name.strip().lower()
+        if clean in self.models:
+            return self.models[clean]
+        return RetryPolicy(
+            perturn=self.perturn,
+            validation=self.validation,
+            maxruns=self.maxruns,
+            backoff=self.backoff.model_copy(),
+        )
 
 
 def _default_search_tools() -> list[SearchTool]:
@@ -511,13 +683,12 @@ class SearchSettings(BaseConfigModel):
             ValueError: If a required search API key is missing or blank.
         """
         for tool in self.tools:
-            clean = tool.strip().lower()
-            if clean in _SEARCH_PROVIDER_KEY_FIELDS:
-                key = self.get_key_for_provider(clean)
+            if tool in _SEARCH_PROVIDER_KEY_FIELDS:
+                key = self.get_key_for_provider(tool)
                 if key is None or not key.get_secret_value().strip():
-                    field_name, env_name = _SEARCH_PROVIDER_KEY_FIELDS[clean]
+                    field_name, env_name = _SEARCH_PROVIDER_KEY_FIELDS[tool]
                     raise ValueError(
-                        f"A search API key must be provided for '{clean}' via 'ai.search.{field_name}', "
+                        f"A search API key must be provided for '{tool}' via 'ai.search.{field_name}', "
                         f"'{env_prefix}_AI_SEARCH_{field_name.upper()}', or the "
                         f"{env_name} environment variable."
                     )
@@ -526,13 +697,17 @@ class SearchSettings(BaseConfigModel):
 class FallbackSettings(BaseConfigModel):
     """Fallback FPS step-down rules triggered after repeated non-retryable failures."""
 
-    attempts: NonNegativeInt = Field(
-        default=5,
-        description="Number of fallback FPS re-encoding tiers (0 disables fallback re-encoding).",
+    enabled: bool = Field(
+        default=True,
+        description="Whether fallback FPS re-encoding is enabled.",
     )
-    multiplier: Annotated[float, Gt(1.0)] = Field(
-        default=2.0,
-        description="Divisor multiplier applied per tier (base_fps / multiplier ** tier).",
+    minfps: PositiveFloat = Field(
+        default=0.01,
+        description="Minimum video FPS floor; below this FPS, fallback switches to 0 fps (audio-only).",
+    )
+    divisor: Annotated[float, Gt(1.0)] = Field(
+        default=4.0,
+        description="Divisor applied per tier (base_fps / divisor ** tier).",
     )
 
 
@@ -543,9 +718,9 @@ class StageReencodeSettings(BaseConfigModel):
         default=ByteSize(0),
         description="Minimum file size triggering initial re-encoding (0 disables initial re-encoding).",
     )
-    fps: PositiveFloat | Literal["keyframes"] = Field(
+    fps: NonNegativeFloat | Literal["keyframes"] = Field(
         default=1.0,
-        description="Target framerate in FPS, or 'keyframes' to extract native keyframes only.",
+        description="Target framerate in FPS (0 for audio-only), or 'keyframes' to extract native keyframes only.",
     )
     height: PositiveInt = Field(
         default=360,
@@ -576,6 +751,7 @@ class ReencodeSettings(BaseConfigModel):
         default_factory=lambda: StageReencodeSettings(
             threshold=ByteSize(300_000_000),
             fps="keyframes",
+            fallback=FallbackSettings(minfps=0.005),
         ),
         description="Re-encoding rules for the whole-video summary proxy.",
     )
@@ -583,6 +759,7 @@ class ReencodeSettings(BaseConfigModel):
         default_factory=lambda: StageReencodeSettings(
             threshold=ByteSize(0),
             fps=1.0,
+            fallback=FallbackSettings(minfps=0.01),
         ),
         description="Re-encoding rules for individual video chunk segments.",
     )
@@ -601,8 +778,16 @@ class ReencodeSettings(BaseConfigModel):
         return merge_section_defaults(
             val,
             {
-                "summary": {"threshold": ByteSize(300_000_000), "fps": "keyframes"},
-                "segment": {"threshold": ByteSize(0), "fps": 1.0},
+                "summary": {
+                    "threshold": ByteSize(300_000_000),
+                    "fps": "keyframes",
+                    "fallback": {"minfps": 0.005},
+                },
+                "segment": {
+                    "threshold": ByteSize(0),
+                    "fps": 1.0,
+                    "fallback": {"minfps": 0.01},
+                },
             },
         )
 
@@ -627,7 +812,7 @@ class SplittingSettings(BaseConfigModel):
 class StageExecutionConfig(BaseConfigModel):
     """Per-stage model, tier, and agentic execution configuration."""
 
-    model: str = Field(description="Gemini model identifier (e.g. 'gemini-4-hydrogen').")
+    model: ModelName = Field(description="Gemini model identifier (e.g. 'gemini-4-hydrogen').")
     tier: ServiceTier | None = Field(
         default=None,
         description="Optional Google Gemini service tier.",
@@ -657,25 +842,38 @@ class StageModelsMixin(BaseConfigModel):
     @model_validator(mode="before")
     @classmethod
     def _apply_stage_agentic_defaults(cls, val: Any) -> Any:
-        """Strips null stage entries and defaults summary and lyrics agentic to True when omitted.
+        """Strips null stage entries and populates default models and agentic flags when omitted.
 
         Args:
             val: Raw stage model settings dictionary before validation.
 
         Returns:
-            Any: Normalized dictionary with null stages stripped and stage-appropriate agentic defaults.
+            Any: Normalized dictionary with null stages stripped and stage-appropriate defaults.
         """
         return merge_section_defaults(
             val,
             {
-                "summary": {"agentic": True},
-                "subtitles": {},
-                "lyrics": {"agentic": True},
+                "summary": {"model": "gemini-3.5-flash-lite", "agentic": True},
+                "subtitles": {"model": "gemini-4-hydrogen"},
+                "lyrics": {"model": "gemini-3.5-flash-lite", "agentic": True},
             },
         )
 
 
-class AiSettings(BaseConfigModel):
+class RateLimitPolicy(BaseConfigModel):
+    """Per-minute request and token rate limit configuration."""
+
+    rpm: PositiveInt = Field(
+        default=4,
+        description="Maximum Requests Per Minute (RPM) allowed per model.",
+    )
+    tpm: PositiveInt = Field(
+        default=250000,
+        description="Maximum Tokens Per Minute (TPM) allowed per model.",
+    )
+
+
+class AiSettings(RateLimitPolicy):
     """Configuration for the Google Gemini execution engine, rate limits, storage, and search."""
 
     key: SecretStr | None = Field(
@@ -686,13 +884,9 @@ class AiSettings(BaseConfigModel):
         default=None,
         description="Optional custom base URL or proxy for Google Gemini API calls.",
     )
-    rpm: PositiveInt = Field(
-        default=4,
-        description="Maximum Requests Per Minute (RPM) allowed per model.",
-    )
-    tpm: PositiveInt = Field(
-        default=250000,
-        description="Maximum Tokens Per Minute (TPM) allowed per model.",
+    models: dict[str, RateLimitPolicy] = Field(
+        default_factory=dict,
+        description="Optional per-model RPM/TPM rate limit overrides inheriting defaults from 'ai'.",
     )
     storage: StorageSettings = Field(
         default_factory=StorageSettings,
@@ -702,6 +896,19 @@ class AiSettings(BaseConfigModel):
         default_factory=SearchSettings,
         description="Web search configuration for lyrics and metadata retrieval.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _merge_model_limits(cls, val: Any) -> Any:
+        """Normalizes model keys and inherits top-level rpm/tpm defaults into per-model rate limits.
+
+        Args:
+            val: Raw input dictionary before validation.
+
+        Returns:
+            Any: Normalized dictionary with per-model rate limit defaults merged.
+        """
+        return _merge_model_overrides(val, ("rpm", "tpm"))
 
     @model_validator(mode="after")
     def _apply_env_fallbacks(self) -> Self:
@@ -715,3 +922,18 @@ class AiSettings(BaseConfigModel):
         if self.baseurl is None and (val := _get_env_value("GEMINI_BASE_URL")):
             self.baseurl = HttpUrl(val)
         return self
+
+    def resolve_rate_limits(self, model_name: str) -> tuple[int, int]:
+        """Resolves effective (rpm, tpm) limits for a Gemini model, falling back to top-level defaults.
+
+        Args:
+            model_name: Gemini model identifier.
+
+        Returns:
+            tuple[int, int]: Effective (rpm, tpm) limits for the target model.
+        """
+        clean = model_name.strip().lower()
+        if clean in self.models:
+            entry = self.models[clean]
+            return entry.rpm, entry.tpm
+        return self.rpm, self.tpm
