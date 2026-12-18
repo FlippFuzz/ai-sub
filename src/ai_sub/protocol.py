@@ -7,7 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, NonNegativeFloat, NonNegativeInt
 
-from ai_sub.config import ModelName, RetryPolicy, ServiceTier
+from ai_sub.config import ModelName, RetryPolicy, ServiceTier, VideoProcessingMode
 from ai_sub.jobs.job_base import EncodingMode, TaskType
 from ai_sub.jobs.lyrics import LyricsJob
 from ai_sub.jobs.subtitles import DetectedMusicalPerformance, Subtitles, SubtitlesJob
@@ -31,7 +31,7 @@ class TaskClaimResponse(BaseModel):
 
     task_id: str = Field(description="Unique task identifier (e.g. 'part_001').")
     task_type: TaskType = Field(description="Type of task to execute.")
-    pipeline_name: str = Field(description="Name of the combination pipeline (e.g. 'combo_38f').")
+    pipeline_name: str = Field(description="Name of the combination pipeline (e.g. 'combo_helium').")
     video_id: str = Field(description="Video identifier string.")
     model: str = Field(description="Gemini model identifier to employ.")
     media_url: str = Field(description="Relative media download endpoint on the server.")
@@ -60,9 +60,9 @@ class TaskClaimResponse(BaseModel):
         default_factory=list,
         description="Search tools permitted for this task.",
     )
-    agentic_video: bool = Field(
-        default=False,
-        description="Whether to enable agentic video inspection.",
+    processing: VideoProcessingMode = Field(
+        default="static",
+        description="Video processing mode ('auto', 'static', or 'agentic').",
     )
     service_tier: ServiceTier | None = Field(
         default=None,
@@ -103,7 +103,7 @@ class TaskClaimResponse(BaseModel):
             "user_context": self.user_context,
             "model_name": self.model,
             "service_tier": self.service_tier,
-            "agentic_video": self.agentic_video,
+            "processing": self.processing,
             "fps": self.fps,
             "encoding": self.encoding,
             "fallback_tier": self.fallback_tier,

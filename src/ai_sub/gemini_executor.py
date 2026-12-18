@@ -26,7 +26,7 @@ from httpx2 import TimeoutException, TransportError
 from pydantic import BaseModel, ValidationError
 from pyrate_limiter import Duration, Limiter, limiter_factory
 
-from ai_sub.config import AiSettings, RetryPolicy, ServiceTier
+from ai_sub.config import AiSettings, RetryPolicy, ServiceTier, VideoProcessingMode
 from ai_sub.jobs.job_base import Prompt
 from ai_sub.search.search_base import BaseSearchProvider
 
@@ -48,6 +48,9 @@ _AUDIO_MIME_TYPES: dict[str, str] = {
 }
 
 _RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+# Models capped at "high" thinking alongside all gemini-3* models; other models use "xhigh".
+_HIGH_ONLY_THINKING_MODELS = frozenset({"gemini-4-carbon", "gemini-4-argon"})
 
 # Transient/server Interactions API error codes (plus standard gRPC aliases); all other codes are non-retryable
 _RETRYABLE_INTERACTION_CODES = frozenset(
@@ -87,6 +90,20 @@ class InteractionFailedError(Exception):
         """
         super().__init__(message)
         self.retryable = retryable
+
+
+def _resolve_thinking_level(model_id: str) -> str:
+    """Selects the highest supported thinking level for a Gemini model.
+
+    Args:
+        model_id: Canonical lowercase Gemini model identifier.
+
+    Returns:
+        str: 'high' for gemini-3* and deny-listed models, or 'xhigh' otherwise.
+    """
+    if model_id.startswith("gemini-3") or model_id in _HIGH_ONLY_THINKING_MODELS:
+        return "high"
+    return "xhigh"
 
 
 def _resolve_media_mime_type(file_path: Path) -> str:
@@ -1067,7 +1084,7 @@ class GeminiExecutor:
         model_name: str,
         service_tier: ServiceTier | None = None,
         tools: Sequence[Callable[..., Any] | dict[str, Any] | BaseSearchProvider] | None = None,
-        agentic_video: bool = False,
+        processing: VideoProcessingMode = "static",
         task_label: str | None = None,
         retry_settings: RetryPolicy | None = None,
         validation_buffer_ms: int = 2000,
@@ -1080,10 +1097,10 @@ class GeminiExecutor:
             media_path: Path to the local video or audio-only media file.
             video_duration_ms: Duration in milliseconds for token rate calculations.
             response_type: Expected Pydantic model response schema.
-            model_name: Gemini model identifier (e.g., 'gemini-3.8-flash').
+            model_name: Gemini model identifier (e.g., 'gemini-helium').
             service_tier: Optional Gemini service tier.
             tools: Sequence of callable tools, tool dicts, or BaseSearchProvider instances.
-            agentic_video: Whether to enable Agentic Video Understanding (ignored for audio-only media).
+            processing: Video processing mode ('auto', 'static', or 'agentic'; ignored for audio-only media).
             task_label: Optional label for display in turn spans.
             retry_settings: Optional task-specific retry policy overriding default settings.
             validation_buffer_ms: Allowed subtitle timestamp overflow tolerance in milliseconds. Defaults to 2000.
@@ -1121,13 +1138,13 @@ class GeminiExecutor:
                 "mime_type": effective_mime,
             }
         else:
+            # Always pass processing explicitly so models like gemini-helium do not silently default to "auto".
             media_input = {
                 "type": "video",
                 "uri": remote_file.uri,
                 "mime_type": effective_mime,
+                "processing": processing,
             }
-            if agentic_video:
-                media_input["processing"] = "agentic"
 
         initial_input = [media_input, {"type": "text", "text": prompt.user}]
         gemini_tools, dispatch_map = self._setup_tools(tools)
@@ -1136,7 +1153,10 @@ class GeminiExecutor:
             "mime_type": "application/json",
             "schema": response_type.model_json_schema(),
         }
-        generation_config = {"thinking_level": "high", "thinking_summaries": "auto"}
+        generation_config = {
+            "thinking_level": _resolve_thinking_level(model_id),
+            "thinking_summaries": "auto",
+        }
         label = task_label.capitalize() if task_label else "Generation"
         max_outer_attempts = effective_retry.validation + 1
 

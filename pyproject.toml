@@ -16,7 +16,7 @@ dependencies = [
     "static-ffmpeg",
     "pydantic",
     "pydantic-settings",
-    "google-genai >= 3.0.0",
+    "google-genai >= 3.11.0",
     "logfire[google-genai, httpx] >= 4.39.0",
     "opentelemetry-instrumentation-httpx >= 0.65b0",
     "ddgs",

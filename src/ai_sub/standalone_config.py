@@ -31,7 +31,7 @@ class StandaloneLoggingSettings(LoggingSettings):
 
 
 class StandaloneAiSettings(AiSettings, StageModelsMixin):
-    """AI engine settings extended with validation buffer and per-stage model, tier, and agentic options."""
+    """AI engine settings extended with validation buffer and per-stage model, tier, and processing options."""
 
     buffer: Annotated[timedelta, Ge(timedelta(0))] = Field(
         default=timedelta(seconds=2),

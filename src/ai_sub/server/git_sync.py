@@ -579,7 +579,7 @@ class GitSyncManager:
 
         Args:
             video_id: Video identifier.
-            full_shortcode: Model lineage shortcode (e.g. 'g35l-g4h-g35l-011910').
+            full_shortcode: Model lineage shortcode (e.g. 'g35l-ghe-g35l-011910').
             uploader: Optional channel or folder uploader handle. Defaults to None.
 
         Returns:

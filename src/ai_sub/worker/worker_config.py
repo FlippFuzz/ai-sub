@@ -94,6 +94,7 @@ class WorkerSettings(YamlFileSettings):
     )
     models: ModelNameList = Field(
         default_factory=lambda: [
+            "gemini-helium",
             "gemini-4-hydrogen",
             "gemini-3.8-flash",
             "gemini-3.6-flash",

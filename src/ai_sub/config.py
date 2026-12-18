@@ -39,6 +39,7 @@ from pydantic_settings import (
 )
 
 ServiceTier = Literal["standard", "flex", "priority"]
+VideoProcessingMode = Literal["auto", "static", "agentic"]
 SearchTool = Literal["builtin", "duckduckgo", "ollama", "langsearch", "tinyfish", "lrclib"]
 
 _YAML_PATH: ContextVar[Path | None] = ContextVar("_yaml_path", default=None)
@@ -810,39 +811,39 @@ class SplittingSettings(BaseConfigModel):
 
 
 class StageExecutionConfig(BaseConfigModel):
-    """Per-stage model, tier, and agentic execution configuration."""
+    """Per-stage model, tier, and video processing configuration."""
 
-    model: ModelName = Field(description="Gemini model identifier (e.g. 'gemini-4-hydrogen').")
+    model: ModelName = Field(description="Gemini model identifier (e.g. 'gemini-helium').")
     tier: ServiceTier | None = Field(
         default=None,
         description="Optional Google Gemini service tier.",
     )
-    agentic: bool = Field(
-        default=False,
-        description="Whether to enable agentic video understanding for this stage.",
+    processing: VideoProcessingMode = Field(
+        default="static",
+        description="Video processing mode ('auto', 'static', or 'agentic').",
     )
 
 
 class StageModelsMixin(BaseConfigModel):
-    """Shared per-stage model defaults and agentic fallback validator."""
+    """Shared per-stage model defaults and processing fallback validator."""
 
     summary: StageExecutionConfig = Field(
-        default_factory=lambda: StageExecutionConfig(model="gemini-3.5-flash-lite", agentic=True),
-        description="Model, tier, and agentic settings for whole-video summary.",
+        default_factory=lambda: StageExecutionConfig(model="gemini-3.5-flash-lite", processing="agentic"),
+        description="Model, tier, and video processing settings for whole-video summary.",
     )
     subtitles: StageExecutionConfig = Field(
-        default_factory=lambda: StageExecutionConfig(model="gemini-4-hydrogen", agentic=False),
-        description="Model, tier, and agentic settings for subtitle transcription.",
+        default_factory=lambda: StageExecutionConfig(model="gemini-helium", processing="static"),
+        description="Model, tier, and video processing settings for subtitle transcription.",
     )
     lyrics: StageExecutionConfig = Field(
-        default_factory=lambda: StageExecutionConfig(model="gemini-3.5-flash-lite", agentic=True),
-        description="Model, tier, and agentic settings for lyrics refinement.",
+        default_factory=lambda: StageExecutionConfig(model="gemini-3.5-flash-lite", processing="agentic"),
+        description="Model, tier, and video processing settings for lyrics refinement.",
     )
 
     @model_validator(mode="before")
     @classmethod
-    def _apply_stage_agentic_defaults(cls, val: Any) -> Any:
-        """Strips null stage entries and populates default models and agentic flags when omitted.
+    def _apply_stage_defaults(cls, val: Any) -> Any:
+        """Strips null stage entries and populates default models and processing modes when omitted.
 
         Args:
             val: Raw stage model settings dictionary before validation.
@@ -853,9 +854,9 @@ class StageModelsMixin(BaseConfigModel):
         return merge_section_defaults(
             val,
             {
-                "summary": {"model": "gemini-3.5-flash-lite", "agentic": True},
-                "subtitles": {"model": "gemini-4-hydrogen"},
-                "lyrics": {"model": "gemini-3.5-flash-lite", "agentic": True},
+                "summary": {"model": "gemini-3.5-flash-lite", "processing": "agentic"},
+                "subtitles": {"model": "gemini-helium", "processing": "static"},
+                "lyrics": {"model": "gemini-3.5-flash-lite", "processing": "agentic"},
             },
         )
 

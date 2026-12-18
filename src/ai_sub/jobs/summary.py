@@ -8,6 +8,7 @@ from typing import ClassVar, Self
 from pydantic import BaseModel, Field, ValidationInfo, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
+from ai_sub.config import VideoProcessingMode
 from ai_sub.jobs.job_base import (
     AiJob,
     CleanTimestamp,
@@ -261,9 +262,9 @@ class SummaryJob(AiJob):
         default="gemini-3.5-flash-lite",
         description="Gemini model identifier.",
     )
-    agentic_video: bool = Field(
-        default=True,
-        description="Whether to enable agentic video exploration.",
+    processing: VideoProcessingMode = Field(
+        default="agentic",
+        description="Video processing mode ('auto', 'static', or 'agentic').",
     )
     response: SummaryAiResponse | None = Field(
         default=None,
@@ -271,7 +272,7 @@ class SummaryJob(AiJob):
     )
 
     async def execute(self, ctx: WorkerContext) -> SummaryAiResponse:
-        """Executes whole-video summary analysis using agentic, static, or audio-only inspection.
+        """Executes whole-video summary analysis using agentic, static, auto, or audio-only inspection.
 
         Args:
             ctx: Worker runtime context containing executor and search providers.

@@ -303,7 +303,7 @@ class ComboRunner:
             task_type: Target AI task category.
 
         Returns:
-            StageExecutionConfig: Model, tier, and agentic flag for the stage.
+            StageExecutionConfig: Model, tier, and processing mode for the stage.
         """
         if task_type == TaskType.SUMMARY:
             return self.config.summary

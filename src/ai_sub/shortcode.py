@@ -10,75 +10,53 @@ from ai_sub.jobs.lyrics import LYRICS_PROMPT_VERSION
 from ai_sub.jobs.subtitles import SUBTITLES_PROMPT_VERSION
 from ai_sub.jobs.summary import SUMMARY_PROMPT_VERSION
 
+# Ordered lowest -> highest priority; 1-based position determines tier rank (0 is reserved for disabled stages).
+_MODELS: tuple[tuple[str, str], ...] = (
+    ("gemini-3.5-flash-lite", "g35l"),
+    ("gemini-3.5-flash", "g35f"),
+    ("gemini-3.6-flash", "g36f"),
+    ("gemini-3.7-flash", "g37f"),
+    ("gemini-3.8-flash", "g38f"),
+    ("gemini-4-hydrogen", "g4h"),
+    ("gemini-helium", "ghe"),
+    ("gemini-4-argon", "g4a"),
+    ("gemini-4-neon", "g4n"),
+    ("gemini-4-carbon", "g4c"),
+)
 
-@dataclass(frozen=True)
-class _Tier:
-    """Gemini model tier definition with accepted shortcodes (first is canonical)."""
-
-    name: str
-    codes: list[str]
-
-
-# Ordered lowest -> highest priority; list position determines tier rank.
-_TIERS: list[_Tier] = [
-    _Tier("flash-lite", ["l"]),
-    _Tier("flash", ["f"]),
-    _Tier("pro", ["p"]),
-    _Tier("hydrogen", ["h"]),
-    _Tier("argon", ["a"]),
-    _Tier("carbon", ["c"]),
-]
-
-_TIER_ENCODE: dict[str, str] = {t.name: t.codes[0] for t in _TIERS}
-_TIER_DECODE: dict[str, tuple[str, int]] = {code: (t.name, rank) for rank, t in enumerate(_TIERS) for code in t.codes}
-
-_MODEL_RE = re.compile(r"^gemini-(\d(?:\.\d)?)-([a-z-]+)$")
-_CODE_RE = re.compile(r"^g(\d{1,2})([a-z]{1,2})$")
-_TRACK_RE = re.compile(r"(?:^|[./])(raw-)?((?:g\d{1,2}[a-z]{1,2}-){1,3}\d{6})$")
+_MODEL_TO_CODE: dict[str, str] = dict(_MODELS)
+_CODE_TO_MODEL: dict[str, tuple[str, int]] = {code: (name, rank) for rank, (name, code) in enumerate(_MODELS, start=1)}
+_CODE_ALT = "|".join(re.escape(code) for code in sorted(_CODE_TO_MODEL, key=len, reverse=True))
+_TRACK_RE = re.compile(rf"(?:^|[./])(raw-)?((?:(?:{_CODE_ALT})-){{1,3}}\d{{6}})$")
 
 
 def generate_model_shortcode(model_name: str) -> str:
     """Generates a compact shortcode for a supported Gemini model identifier.
 
-    Transforms Gemini models into 'g<version><tier>' (e.g., 'g4c', 'g4a', 'g4h', 'g38f', 'g35l').
-
     Args:
-        model_name: Gemini model identifier (e.g., 'gemini-3.8-flash', 'gemini-4-hydrogen').
+        model_name: Gemini model identifier (e.g., 'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash').
 
     Returns:
-        str: Compact shortcode string.
+        str: Compact shortcode string (e.g., 'ghe', 'g4h', 'g38f').
 
     Raises:
-        ValueError: If model_name is not a recognized Gemini model tier.
+        ValueError: If model_name is not in the supported model registry.
     """
-    match = _MODEL_RE.fullmatch(model_name.strip().lower())
-    if not match or (tier_code := _TIER_ENCODE.get(match.group(2))) is None:
+    if (code := _MODEL_TO_CODE.get(model_name.strip().lower())) is None:
         raise ValueError(f"Unsupported Gemini model name for shortcode: '{model_name}'")
-
-    version_code = match.group(1).replace(".", "")
-    return f"g{version_code}{tier_code}"
+    return code
 
 
 def _decode_model_code(code: str) -> tuple[str, int] | None:
     """Decodes a single model shortcode into its full model name and numeric rank score.
 
     Args:
-        code: Shortcode token (e.g., 'g38f', 'g4h').
+        code: Shortcode token (e.g., 'ghe', 'g4h', 'g38f').
 
     Returns:
         tuple[str, int] | None: (full_model_name, model_rank_score) or None if invalid.
     """
-    match = _CODE_RE.fullmatch(code)
-    if not match:
-        return None
-    ver_code, tier_code = match.group(1), match.group(2)
-    tier_info = _TIER_DECODE.get(tier_code)
-    if tier_info is None:
-        return None
-    tier_name, tier_rank = tier_info
-    ver_display = ver_code if len(ver_code) == 1 else f"{ver_code[0]}.{ver_code[1:]}"
-    ver_score = int(ver_code.ljust(2, "0"))
-    return f"gemini-{ver_display}-{tier_name}", ver_score * 100 + tier_rank
+    return _CODE_TO_MODEL.get(code)
 
 
 def generate_full_shortcode(
@@ -102,7 +80,7 @@ def generate_full_shortcode(
         lyrics_prompt_version: Lyrics prompt version number. Defaults to LYRICS_PROMPT_VERSION.
 
     Returns:
-        str: Lineage tag formatted as '<models>-<sum_v><sub_v><lyr_v>' (e.g., 'g35l-g4h-g35l-011910').
+        str: Lineage tag formatted as '<models>-<sum_v><sub_v><lyr_v>' (e.g., 'g35l-ghe-g35l-011910').
 
     Raises:
         ValueError: If any prompt version is outside valid bounds for 2-digit formatting.
@@ -150,7 +128,7 @@ class SubtitleTrackInfo:
         """Compact model lineage label with draft indicator when unrefined.
 
         Returns:
-            str: Display label string (e.g., 'g35l-g4h-g35l' or 'g35l-g4h-g35l [Draft]').
+            str: Display label string (e.g., 'g35l-ghe-g35l' or 'g35l-ghe-g35l [Draft]').
         """
         base = self.models_shortcode if self.shortcode else self.model
         return base if self.is_refined else f"{base} [Draft]"
@@ -160,7 +138,7 @@ class SubtitleTrackInfo:
         """Full subtitle track name including lineage shortcode and draft indicator.
 
         Returns:
-            str: Track name string (e.g., 'gemini-4-hydrogen [g35l-g4h-g35l-011910]').
+            str: Track name string (e.g., 'gemini-helium [g35l-ghe-g35l-011910]').
         """
         base = f"{self.model} [{self.shortcode}]" if self.shortcode else self.model
         return base if self.is_refined else f"{base} [Draft]"

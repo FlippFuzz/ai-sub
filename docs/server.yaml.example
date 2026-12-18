@@ -110,16 +110,16 @@ log:
 
 # Active Pipeline Combinations
 pipelines:
-  - name: "combo_40f"
+  - name: "combo_helium"
     summary:
       model: "gemini-3.5-flash-lite"
-      # agentic: true
+      # processing: "agentic"  # "auto", "static", or "agentic"
     subtitles:
-      model: "gemini-4-hydrogen"
-      # agentic: false
+      model: "gemini-helium"
+      # processing: "static"
     lyrics:
       model: "gemini-3.5-flash-lite"
-      # agentic: true
+      # processing: "agentic"
     # searchtools: ["tinyfish", "lrclib"]
 
   - name: "combo_35l"

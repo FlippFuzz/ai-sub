@@ -85,7 +85,7 @@ class ServerReencodeSettings(ReencodeSettings):
 class PipelineConfig(StageModelsMixin):
     """Configuration for an independent model processing pipeline."""
 
-    name: str = Field(description="Unique identifier for the pipeline (e.g. 'combo_40f').")
+    name: str = Field(description="Unique identifier for the pipeline (e.g. 'combo_helium').")
     searchtools: SearchToolList = Field(
         default_factory=_default_pipeline_search_tools,
         description="Search tools required for this pipeline.",
@@ -233,7 +233,7 @@ def _get_default_pipelines() -> list[PipelineConfig]:
         list[PipelineConfig]: Standard default pipelines.
     """
     return [
-        PipelineConfig(name="combo_40f"),
+        PipelineConfig(name="combo_helium"),
         PipelineConfig(
             name="combo_35l",
             subtitles=StageExecutionConfig(model="gemini-3.5-flash-lite"),

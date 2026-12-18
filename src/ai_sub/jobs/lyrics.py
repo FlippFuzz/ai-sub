@@ -8,6 +8,7 @@ from typing import ClassVar, Self
 import logfire
 from pydantic import Field, ValidationInfo, model_validator
 
+from ai_sub.config import VideoProcessingMode
 from ai_sub.jobs.job_base import Prompt, TaskType, WorkerContext, build_user_prompt
 from ai_sub.jobs.subtitles import (
     BaseSubtitleAiResponse,
@@ -247,9 +248,9 @@ class LyricsJob(BaseSubtitleJob):
         default_factory=list,
         description="Detected singing performances in this segment.",
     )
-    agentic_video: bool = Field(
-        default=True,
-        description="Whether to enable agentic video exploration.",
+    processing: VideoProcessingMode = Field(
+        default="agentic",
+        description="Video processing mode ('auto', 'static', or 'agentic').",
     )
     response: LyricsAiResponse | None = Field(
         default=None,

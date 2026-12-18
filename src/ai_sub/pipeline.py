@@ -361,9 +361,11 @@ class Pipeline(BaseModel):
     summary_enabled: bool = Field(default=True, description="Whether whole-video summary stage is enabled.")
     lyrics_enabled: bool = Field(default=True, description="Whether musical lyrics refinement is enabled.")
 
-    summary_config: StageExecutionConfig = Field(description="Model, tier, and agentic config for summary.")
-    subtitles_config: StageExecutionConfig = Field(description="Model, tier, and agentic config for subtitles.")
-    lyrics_config: StageExecutionConfig = Field(description="Model, tier, and agentic config for lyrics.")
+    summary_config: StageExecutionConfig = Field(description="Model, tier, and video processing config for summary.")
+    subtitles_config: StageExecutionConfig = Field(
+        description="Model, tier, and video processing config for subtitles."
+    )
+    lyrics_config: StageExecutionConfig = Field(description="Model, tier, and video processing config for lyrics.")
 
     summary_shortcode: str = Field(description="Model shortcode for summary.")
     subtitles_shortcode: str = Field(description="Model lineage shortcode for subtitles.")
@@ -508,9 +510,9 @@ class Pipeline(BaseModel):
             job_dir: Working directory containing state files and segments for this video.
             title: Display title of the video.
             uploader: Channel or uploader identifier.
-            summary_config: Summary stage model, tier, and agentic configuration.
-            subtitles_config: Subtitles stage model, tier, and agentic configuration.
-            lyrics_config: Lyrics stage model, tier, and agentic configuration.
+            summary_config: Summary stage model, tier, and video processing configuration.
+            subtitles_config: Subtitles stage model, tier, and video processing configuration.
+            lyrics_config: Lyrics stage model, tier, and video processing configuration.
             reencode_settings: Re-encoding configuration settings.
             split_settings: Splitting configuration settings.
             retry_settings: Retry configuration settings.
@@ -785,7 +787,7 @@ class Pipeline(BaseModel):
     def _discover_on_disk_state(self) -> None:
         """Inspects job_dir for existing valid YAML checkpoints and restores unit states.
 
-        Deliberately preserves existing checkpoints when only `user_context` or `agentic_video`
+        Deliberately preserves existing checkpoints when only `user_context` or `processing`
         changes between runs; invalidation is scoped to prompt versions, stage model names,
         source video identity/duration, segment boundaries, and upstream stage outputs.
         """
@@ -1233,7 +1235,7 @@ class Pipeline(BaseModel):
                 user_context=self.user_context,
                 model_name=self.summary_config.model,
                 service_tier=self.summary_config.tier,
-                agentic_video=self.summary_config.agentic,
+                processing=self.summary_config.processing,
                 tier_attempts=self.summary.tier_attempts,
                 fallback_tier=self.summary.fallback_tier,
                 fps=self.summary.fps,
@@ -1262,7 +1264,7 @@ class Pipeline(BaseModel):
             return SubtitlesJob(
                 model_name=self.subtitles_config.model,
                 service_tier=self.subtitles_config.tier,
-                agentic_video=self.subtitles_config.agentic,
+                processing=self.subtitles_config.processing,
                 tier_attempts=seg.subtitles_tier_attempts,
                 exhausted=seg.subtitles_exhausted,
                 response=seg.subtitles_response,
@@ -1275,7 +1277,7 @@ class Pipeline(BaseModel):
             detected_performances=sub_resp.detected_musical_performances if sub_resp else [],
             model_name=self.lyrics_config.model,
             service_tier=self.lyrics_config.tier,
-            agentic_video=self.lyrics_config.agentic,
+            processing=self.lyrics_config.processing,
             tier_attempts=seg.lyrics_tier_attempts,
             exhausted=seg.lyrics_exhausted,
             response=seg.lyrics_response,
@@ -1739,9 +1741,9 @@ class Pipeline(BaseModel):
                 "service_tier_subtitles": self.subtitles_config.tier,
                 "service_tier_lyrics": self.lyrics_config.tier if self.lyrics_enabled else None,
                 "search": search_dump,
-                "agentic_video_summary": self.summary_config.agentic if self.summary_enabled else False,
-                "agentic_video_subtitles": self.subtitles_config.agentic,
-                "agentic_video_lyrics": self.lyrics_config.agentic if self.lyrics_enabled else False,
+                "processing_summary": self.summary_config.processing if self.summary_enabled else None,
+                "processing_subtitles": self.subtitles_config.processing,
+                "processing_lyrics": self.lyrics_config.processing if self.lyrics_enabled else None,
                 "validation_buffer_ms": self.validation_buffer_ms,
             },
             "reencode": self.reencode_settings.model_dump(mode="json"),

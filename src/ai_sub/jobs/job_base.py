@@ -22,7 +22,7 @@ from pydantic import (
     ValidationError,
 )
 
-from ai_sub.config import RetryPolicy, ServiceTier, atomic_write_text
+from ai_sub.config import RetryPolicy, ServiceTier, VideoProcessingMode, atomic_write_text
 
 if TYPE_CHECKING:
     from ai_sub.gemini_executor import GeminiExecutor
@@ -324,14 +324,14 @@ class AiJob(BaseJob):
         default=None,
         description="Source media identifier tag used to scope saved checkpoints.",
     )
-    model_name: str = Field(default="gemini-4-hydrogen", description="Gemini model identifier.")
+    model_name: str = Field(default="gemini-helium", description="Gemini model identifier.")
     service_tier: ServiceTier | None = Field(
         default=None,
         description="Optional Google Gemini service tier override.",
     )
-    agentic_video: bool = Field(
-        default=False,
-        description="Whether to enable agentic video exploration.",
+    processing: VideoProcessingMode = Field(
+        default="static",
+        description="Video processing mode ('auto', 'static', or 'agentic').",
     )
     user_context: str | None = Field(
         default=None,
@@ -398,7 +398,7 @@ class AiJob(BaseJob):
             model_name=self.model_name,
             service_tier=self.service_tier,
             tools=tools,
-            agentic_video=self.agentic_video,
+            processing=self.processing,
             task_label=self.task_type.value,
             retry_settings=ctx.retry_settings,
             validation_buffer_ms=ctx.validation_buffer_ms,

@@ -39,17 +39,19 @@ Engine settings are shared across standalone (`ai-sub`) and workers (`ai-sub-wor
 
 ### Per-Stage Models (`--ai.{summary,subtitles,lyrics}.*`)
 
-| Argument                        | Environment Variable         | Description                                                  | Default                 |
-| :------------------------------ | :--------------------------- | :----------------------------------------------------------- | :---------------------- |
-| `--ai.summary.model <model>`    | `AISUB_AI_SUMMARY_MODEL`     | Gemini model for whole-video summary and knowledge indexing. | `gemini-3.5-flash-lite` |
-| `--ai.summary.tier <tier>`      | `AISUB_AI_SUMMARY_TIER`      | Google Gemini service tier (`standard`, `flex`, `priority`). | _None_                  |
-| `--ai.summary.agentic <bool>`   | `AISUB_AI_SUMMARY_AGENTIC`   | Whether to enable agentic video understanding for summary.   | `True`                  |
-| `--ai.subtitles.model <model>`  | `AISUB_AI_SUBTITLES_MODEL`   | Gemini model for audio-visual subtitle transcription.        | `gemini-4-hydrogen`     |
-| `--ai.subtitles.tier <tier>`    | `AISUB_AI_SUBTITLES_TIER`    | Google Gemini service tier for subtitle generation.          | _None_                  |
-| `--ai.subtitles.agentic <bool>` | `AISUB_AI_SUBTITLES_AGENTIC` | Whether to enable agentic video understanding for subtitles. | `False`                 |
-| `--ai.lyrics.model <model>`     | `AISUB_AI_LYRICS_MODEL`      | Gemini model for musical lyrics refinement.                  | `gemini-3.5-flash-lite` |
-| `--ai.lyrics.tier <tier>`       | `AISUB_AI_LYRICS_TIER`       | Google Gemini service tier for lyrics refinement.            | _None_                  |
-| `--ai.lyrics.agentic <bool>`    | `AISUB_AI_LYRICS_AGENTIC`    | Whether to enable agentic video understanding for lyrics.    | `True`                  |
+Thinking level is selected automatically per model: `high` for `gemini-3*`, `gemini-4-carbon`, and `gemini-4-argon`, and `xhigh` for all other models (including `gemini-helium`, `gemini-4-hydrogen`, and `gemini-4-neon`). Video `processing` is always passed explicitly on video inputs (`auto`, `static`, or `agentic`) and ignored for audio-only fallback.
+
+| Argument                           | Environment Variable            | Description                                                        | Default                 |
+| :--------------------------------- | :------------------------------ | :----------------------------------------------------------------- | :---------------------- |
+| `--ai.summary.model <model>`       | `AISUB_AI_SUMMARY_MODEL`        | Gemini model for whole-video summary and knowledge indexing.       | `gemini-3.5-flash-lite` |
+| `--ai.summary.tier <tier>`         | `AISUB_AI_SUMMARY_TIER`         | Google Gemini service tier (`standard`, `flex`, `priority`).       | _None_                  |
+| `--ai.summary.processing <mode>`   | `AISUB_AI_SUMMARY_PROCESSING`   | Video processing mode for summary (`auto`, `static`, `agentic`).   | `"agentic"`             |
+| `--ai.subtitles.model <model>`     | `AISUB_AI_SUBTITLES_MODEL`      | Gemini model for audio-visual subtitle transcription.              | `gemini-helium`         |
+| `--ai.subtitles.tier <tier>`       | `AISUB_AI_SUBTITLES_TIER`       | Google Gemini service tier for subtitle generation.                | _None_                  |
+| `--ai.subtitles.processing <mode>` | `AISUB_AI_SUBTITLES_PROCESSING` | Video processing mode for subtitles (`auto`, `static`, `agentic`). | `"static"`              |
+| `--ai.lyrics.model <model>`        | `AISUB_AI_LYRICS_MODEL`         | Gemini model for musical lyrics refinement.                        | `gemini-3.5-flash-lite` |
+| `--ai.lyrics.tier <tier>`          | `AISUB_AI_LYRICS_TIER`          | Google Gemini service tier for lyrics refinement.                  | _None_                  |
+| `--ai.lyrics.processing <mode>`    | `AISUB_AI_LYRICS_PROCESSING`    | Video processing mode for lyrics (`auto`, `static`, `agentic`).    | `"agentic"`             |
 
 ### Files API Storage Settings (`--ai.storage.*`)
 
