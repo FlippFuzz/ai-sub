@@ -32,21 +32,43 @@ sudo apt update
 sudo apt install -y python3 python3-venv python3-pip git nginx fail2ban apache2-utils wget curl
 ```
 
-### Step 2: Open Network Ports
+> **HTTP/3 (QUIC) Requirement:** Verify your Nginx build includes `--with-http_v3_module`:
+>
+> ```bash
+> nginx -V 2>&1 | grep -- --with-http_v3_module
+> ```
+>
+> Ubuntu 26.04 LTS includes this module in its default `nginx` package (Nginx 1.28+). On older releases (such as Ubuntu 24.04), install Nginx 1.25.0+ from the [official nginx.org Linux packages repository](https://nginx.org/en/linux_packages.html) (note that `nginx.org` packages use `/etc/nginx/conf.d/` instead of `/etc/nginx/sites-available/` and `/etc/nginx/sites-enabled/`).
 
-#### a. Open Ports 80 and 443 in Oracle Cloud Console
+### Step 2: Open Network Ports (IPv4, IPv6, and QUIC)
 
-Ensure security lists and virtual cloud network (VCN) ingress rules permit TCP traffic on ports `80` and `443`.
+#### a. Configure Oracle Cloud Console and DNS
+
+- Ensure your VCN, subnet, and instance VNIC have IPv6 enabled (including a `::/0` route to the Internet Gateway) and your domain has both `A` (IPv4) and `AAAA` (IPv6) DNS records pointing to the server.
+- Ensure VCN security lists or network security groups (NSGs) permit ingress from both **IPv4 (`0.0.0.0/0`)** and **IPv6 (`::/0`)** on:
+  - **TCP** ports `80` (HTTP / Certbot validation) and `443` (HTTPS / HTTP/2)
+  - **UDP** port `443` (QUIC / HTTP/3)
 
 #### b. Open Ports 80 and 443 in the Ubuntu Firewall
 
 ```bash
+# IPv4
 sudo iptables -I INPUT -p tcp --dport 80 -j ACCEPT
 sudo iptables -I INPUT -p tcp --dport 443 -j ACCEPT
+sudo iptables -I INPUT -p udp --dport 443 -j ACCEPT
+
+# IPv6
+sudo ip6tables -I INPUT -p tcp --dport 80 -j ACCEPT
+sudo ip6tables -I INPUT -p tcp --dport 443 -j ACCEPT
+sudo ip6tables -I INPUT -p udp --dport 443 -j ACCEPT
+
+# Save both IPv4 (/etc/iptables/rules.v4) and IPv6 (/etc/iptables/rules.v6) rules
 sudo netfilter-persistent save
 ```
 
 ### Step 3: Set Up Certbot
+
+Run Certbot before adding the custom `quic` server block in Step 4 so `/etc/letsencrypt/options-ssl-nginx.conf` (which enables TLS 1.3, required by QUIC) and `/etc/letsencrypt/ssl-dhparams.pem` are generated cleanly:
 
 ```bash
 sudo snap install --classic certbot
@@ -68,12 +90,25 @@ sudo htpasswd -c /etc/nginx/.htpasswd worker_user
 ```nginx
 server {
     server_name sub.yourdomain.com;
-    listen [::]:443 ssl ipv6only=on;
+
+    # IPv4 + IPv6 TCP (HTTP/1.1 & HTTP/2)
     listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+
+    # IPv4 + IPv6 UDP (QUIC / HTTP/3)
+    # Only one server block per address:port may specify `reuseport`.
+    listen 443 quic reuseport;
+    listen [::]:443 quic reuseport;
+    http3 on;
+
     ssl_certificate /etc/letsencrypt/live/sub.yourdomain.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/sub.yourdomain.com/privkey.pem;
     include /etc/letsencrypt/options-ssl-nginx.conf;
     ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+
+    # Advertise HTTP/3 (QUIC) support so clients upgrade after the initial TCP handshake
+    add_header Alt-Svc 'h3=":443"; ma=86400' always;
 
     proxy_read_timeout 300s;
     proxy_send_timeout 300s;
@@ -102,23 +137,29 @@ server {
 }
 ```
 
-#### c. Enable the Configuration
+#### c. Enable and Verify the Configuration
+
+Use `restart` so Nginx binds the new `quic reuseport` UDP sockets cleanly without leaving stale workers:
 
 ```bash
 sudo rm -f /etc/nginx/sites-enabled/default
 sudo ln -s /etc/nginx/sites-available/ai-sub /etc/nginx/sites-enabled/
 sudo nginx -t
-sudo systemctl reload nginx
+sudo systemctl restart nginx
+sudo ss -lntup | grep ':443' # Confirm TCP and UDP listeners on both 0.0.0.0:443 and [::]:443
 ```
 
 ### Step 5: Configure Fail2ban for HTTP Authentication Protection
 
 #### a. Create `/etc/fail2ban/jail.d/nginx-http-auth.conf`:
 
+Setting `protocol = tcp,udp` ensures bans apply to both TCP (HTTP/1.1, HTTP/2) and UDP (QUIC / HTTP/3). Ubuntu's default `nftables` backend handles both IPv4 and IPv6 addresses automatically.
+
 ```ini
 [nginx-http-auth]
 enabled  = true
-port     = http,https
+port     = 80,443
+protocol = tcp,udp
 logpath  = /var/log/nginx/error.log
 maxretry = 5
 findtime = 600
@@ -138,7 +179,7 @@ The default YouTube intake configuration enables `bgutil-ytdlp-pot-provider` (vi
 
 ```bash
 # 1. Install NVM
-curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.41.0/install.sh | bash
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh | bash
 
 # 2. Source NVM into the current shell session
 export NVM_DIR="$HOME/.nvm"
@@ -148,6 +189,7 @@ export NVM_DIR="$HOME/.nvm"
 # 3. Install and set Node.js LTS as the default alias
 nvm install --lts
 nvm alias default 'lts/*'
+nvm prune
 
 # 4. Verify node, npm, and npx are accessible
 node -v
