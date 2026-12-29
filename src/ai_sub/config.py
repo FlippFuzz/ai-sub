@@ -40,6 +40,7 @@ from pydantic_settings import (
 
 ServiceTier = Literal["standard", "flex", "priority"]
 VideoProcessingMode = Literal["auto", "static", "agentic"]
+ThinkingLevel = Literal["minimal", "low", "medium", "high", "xhigh"]
 SearchTool = Literal["builtin", "duckduckgo", "ollama", "langsearch", "tinyfish", "lrclib"]
 
 _YAML_PATH: ContextVar[Path | None] = ContextVar("_yaml_path", default=None)
@@ -811,7 +812,7 @@ class SplittingSettings(BaseConfigModel):
 
 
 class StageExecutionConfig(BaseConfigModel):
-    """Per-stage model, tier, and video processing configuration."""
+    """Per-stage model, tier, video processing, thinking, and output token configuration."""
 
     model: ModelName = Field(description="Gemini model identifier (e.g. 'gemini-helium').")
     tier: ServiceTier | None = Field(
@@ -822,28 +823,36 @@ class StageExecutionConfig(BaseConfigModel):
         default="static",
         description="Video processing mode ('auto', 'static', or 'agentic').",
     )
+    thinking: ThinkingLevel = Field(
+        default="high",
+        description="Gemini thinking level ('minimal', 'low', 'medium', 'high', or 'xhigh').",
+    )
+    maxtokens: PositiveInt = Field(
+        default=65536,
+        description="Maximum combined output tokens (thinking, tool use, and response text).",
+    )
 
 
 class StageModelsMixin(BaseConfigModel):
-    """Shared per-stage model defaults and processing fallback validator."""
+    """Shared per-stage model defaults and fallback validator."""
 
     summary: StageExecutionConfig = Field(
         default_factory=lambda: StageExecutionConfig(model="gemini-3.5-flash-lite", processing="agentic"),
-        description="Model, tier, and video processing settings for whole-video summary.",
+        description="Model, tier, video processing, thinking, and token settings for whole-video summary.",
     )
     subtitles: StageExecutionConfig = Field(
         default_factory=lambda: StageExecutionConfig(model="gemini-helium", processing="static"),
-        description="Model, tier, and video processing settings for subtitle transcription.",
+        description="Model, tier, video processing, thinking, and token settings for subtitle transcription.",
     )
     lyrics: StageExecutionConfig = Field(
         default_factory=lambda: StageExecutionConfig(model="gemini-3.5-flash-lite", processing="agentic"),
-        description="Model, tier, and video processing settings for lyrics refinement.",
+        description="Model, tier, video processing, thinking, and token settings for lyrics refinement.",
     )
 
     @model_validator(mode="before")
     @classmethod
     def _apply_stage_defaults(cls, val: Any) -> Any:
-        """Strips null stage entries and populates default models and processing modes when omitted.
+        """Strips null stage entries and populates default stage execution values when omitted.
 
         Args:
             val: Raw stage model settings dictionary before validation.
@@ -854,9 +863,24 @@ class StageModelsMixin(BaseConfigModel):
         return merge_section_defaults(
             val,
             {
-                "summary": {"model": "gemini-3.5-flash-lite", "processing": "agentic"},
-                "subtitles": {"model": "gemini-helium", "processing": "static"},
-                "lyrics": {"model": "gemini-3.5-flash-lite", "processing": "agentic"},
+                "summary": {
+                    "model": "gemini-3.5-flash-lite",
+                    "processing": "agentic",
+                    "thinking": "high",
+                    "maxtokens": 65536,
+                },
+                "subtitles": {
+                    "model": "gemini-helium",
+                    "processing": "static",
+                    "thinking": "high",
+                    "maxtokens": 65536,
+                },
+                "lyrics": {
+                    "model": "gemini-3.5-flash-lite",
+                    "processing": "agentic",
+                    "thinking": "high",
+                    "maxtokens": 65536,
+                },
             },
         )
 

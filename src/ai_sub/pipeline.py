@@ -787,9 +787,9 @@ class Pipeline(BaseModel):
     def _discover_on_disk_state(self) -> None:
         """Inspects job_dir for existing valid YAML checkpoints and restores unit states.
 
-        Deliberately preserves existing checkpoints when only `user_context` or `processing`
-        changes between runs; invalidation is scoped to prompt versions, stage model names,
-        source video identity/duration, segment boundaries, and upstream stage outputs.
+        Deliberately preserves existing checkpoints when only `user_context`, `processing`,
+        `thinking`, or `max_tokens` changes between runs; invalidation is scoped to prompt versions,
+        stage model names, source video identity/duration, segment boundaries, and upstream stage outputs.
         """
         summary_fallback_enabled = self.reencode_settings.summary.fallback.enabled
         segment_fallback_enabled = self.reencode_settings.segment.fallback.enabled
@@ -1236,6 +1236,8 @@ class Pipeline(BaseModel):
                 model_name=self.summary_config.model,
                 service_tier=self.summary_config.tier,
                 processing=self.summary_config.processing,
+                thinking=self.summary_config.thinking,
+                max_tokens=self.summary_config.maxtokens,
                 tier_attempts=self.summary.tier_attempts,
                 fallback_tier=self.summary.fallback_tier,
                 fps=self.summary.fps,
@@ -1265,6 +1267,8 @@ class Pipeline(BaseModel):
                 model_name=self.subtitles_config.model,
                 service_tier=self.subtitles_config.tier,
                 processing=self.subtitles_config.processing,
+                thinking=self.subtitles_config.thinking,
+                max_tokens=self.subtitles_config.maxtokens,
                 tier_attempts=seg.subtitles_tier_attempts,
                 exhausted=seg.subtitles_exhausted,
                 response=seg.subtitles_response,
@@ -1278,6 +1282,8 @@ class Pipeline(BaseModel):
             model_name=self.lyrics_config.model,
             service_tier=self.lyrics_config.tier,
             processing=self.lyrics_config.processing,
+            thinking=self.lyrics_config.thinking,
+            max_tokens=self.lyrics_config.maxtokens,
             tier_attempts=seg.lyrics_tier_attempts,
             exhausted=seg.lyrics_exhausted,
             response=seg.lyrics_response,
@@ -1744,6 +1750,12 @@ class Pipeline(BaseModel):
                 "processing_summary": self.summary_config.processing if self.summary_enabled else None,
                 "processing_subtitles": self.subtitles_config.processing,
                 "processing_lyrics": self.lyrics_config.processing if self.lyrics_enabled else None,
+                "thinking_summary": self.summary_config.thinking if self.summary_enabled else None,
+                "thinking_subtitles": self.subtitles_config.thinking,
+                "thinking_lyrics": self.lyrics_config.thinking if self.lyrics_enabled else None,
+                "max_tokens_summary": self.summary_config.maxtokens if self.summary_enabled else None,
+                "max_tokens_subtitles": self.subtitles_config.maxtokens,
+                "max_tokens_lyrics": self.lyrics_config.maxtokens if self.lyrics_enabled else None,
                 "validation_buffer_ms": self.validation_buffer_ms,
             },
             "reencode": self.reencode_settings.model_dump(mode="json"),

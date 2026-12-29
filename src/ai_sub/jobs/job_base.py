@@ -22,7 +22,7 @@ from pydantic import (
     ValidationError,
 )
 
-from ai_sub.config import RetryPolicy, ServiceTier, VideoProcessingMode, atomic_write_text
+from ai_sub.config import RetryPolicy, ServiceTier, ThinkingLevel, VideoProcessingMode, atomic_write_text
 
 if TYPE_CHECKING:
     from ai_sub.gemini_executor import GeminiExecutor
@@ -333,6 +333,14 @@ class AiJob(BaseJob):
         default="static",
         description="Video processing mode ('auto', 'static', or 'agentic').",
     )
+    thinking: ThinkingLevel = Field(
+        default="high",
+        description="Gemini thinking level ('minimal', 'low', 'medium', 'high', or 'xhigh').",
+    )
+    max_tokens: PositiveInt = Field(
+        default=65536,
+        description="Maximum combined output tokens (thinking, tool use, and response text).",
+    )
     user_context: str | None = Field(
         default=None,
         description="Resolved user-supplied context string applied during execution.",
@@ -399,6 +407,8 @@ class AiJob(BaseJob):
             service_tier=self.service_tier,
             tools=tools,
             processing=self.processing,
+            thinking_level=self.thinking,
+            max_output_tokens=self.max_tokens,
             task_label=self.task_type.value,
             retry_settings=ctx.retry_settings,
             validation_buffer_ms=ctx.validation_buffer_ms,

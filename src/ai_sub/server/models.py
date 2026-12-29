@@ -81,6 +81,8 @@ class ServerTask(BaseModel):
             return TaskClaimResponse(
                 video_duration_ms=pipeline.duration_ms,
                 processing=pipeline.summary_config.processing,
+                thinking=pipeline.summary_config.thinking,
+                max_tokens=pipeline.summary_config.maxtokens,
                 service_tier=pipeline.summary_config.tier,
                 fps=pipeline.summary.fps,
                 encoding=pipeline.summary.encoding,
@@ -100,6 +102,8 @@ class ServerTask(BaseModel):
         if self.task_type == TaskType.SUBTITLES:
             return TaskClaimResponse(
                 processing=pipeline.subtitles_config.processing,
+                thinking=pipeline.subtitles_config.thinking,
+                max_tokens=pipeline.subtitles_config.maxtokens,
                 service_tier=pipeline.subtitles_config.tier,
                 **common,
             )
@@ -109,6 +113,8 @@ class ServerTask(BaseModel):
             draft_subtitles=sub_resp.subtitles if sub_resp else [],
             detected_performances=sub_resp.detected_musical_performances if sub_resp else [],
             processing=pipeline.lyrics_config.processing,
+            thinking=pipeline.lyrics_config.thinking,
+            max_tokens=pipeline.lyrics_config.maxtokens,
             service_tier=pipeline.lyrics_config.tier,
             **common,
         )
