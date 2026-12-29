@@ -114,12 +114,18 @@ pipelines:
     summary:
       model: "gemini-3.5-flash-lite"
       # processing: "agentic"  # "auto", "static", or "agentic"
+      # thinking: "high"       # "minimal", "low", "medium", "high", or "xhigh"
+      # maxtokens: 65536       # Combined thinking, tool use, and response token limit
     subtitles:
       model: "gemini-helium"
       # processing: "static"
+      # thinking: "high"
+      # maxtokens: 65536
     lyrics:
       model: "gemini-3.5-flash-lite"
       # processing: "agentic"
+      # thinking: "high"
+      # maxtokens: 65536
     # searchtools: ["tinyfish", "lrclib"]
 
   - name: "combo_35l"

@@ -26,7 +26,7 @@ from httpx2 import TimeoutException, TransportError
 from pydantic import BaseModel, ValidationError
 from pyrate_limiter import Duration, Limiter, limiter_factory
 
-from ai_sub.config import AiSettings, RetryPolicy, ServiceTier, VideoProcessingMode
+from ai_sub.config import AiSettings, RetryPolicy, ServiceTier, ThinkingLevel, VideoProcessingMode
 from ai_sub.jobs.job_base import Prompt
 from ai_sub.search.search_base import BaseSearchProvider
 
@@ -48,9 +48,6 @@ _AUDIO_MIME_TYPES: dict[str, str] = {
 }
 
 _RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
-
-# Models capped at "high" thinking alongside all gemini-3* models; other models use "xhigh".
-_HIGH_ONLY_THINKING_MODELS = frozenset({"gemini-4-carbon", "gemini-4-argon"})
 
 # Transient/server Interactions API error codes (plus standard gRPC aliases); all other codes are non-retryable
 _RETRYABLE_INTERACTION_CODES = frozenset(
@@ -92,18 +89,29 @@ class InteractionFailedError(Exception):
         self.retryable = retryable
 
 
-def _resolve_thinking_level(model_id: str) -> str:
-    """Selects the highest supported thinking level for a Gemini model.
+def _format_usage(usage: Any) -> str:
+    """Formats an interaction usage object as a compact JSON string for diagnostics.
 
     Args:
-        model_id: Canonical lowercase Gemini model identifier.
+        usage: Usage payload returned on an Interactions API response, or None.
 
     Returns:
-        str: 'high' for gemini-3* and deny-listed models, or 'xhigh' otherwise.
+        str: Serialized JSON usage block, or 'unavailable' when missing.
     """
-    if model_id.startswith("gemini-3") or model_id in _HIGH_ONLY_THINKING_MODELS:
-        return "high"
-    return "xhigh"
+    if usage is None:
+        return "unavailable"
+    try:
+        if hasattr(usage, "model_dump"):
+            dumped = usage.model_dump(mode="json", exclude_none=True)
+            return json.dumps(dumped, ensure_ascii=False)
+        if isinstance(usage, dict):
+            return json.dumps(usage, ensure_ascii=False, default=str)
+        if hasattr(usage, "__dict__"):
+            fields = {k: v for k, v in vars(usage).items() if v is not None}
+            return json.dumps(fields, ensure_ascii=False, default=str)
+    except Exception:
+        pass
+    return str(usage)
 
 
 def _resolve_media_mime_type(file_path: Path) -> str:
@@ -965,7 +973,7 @@ class GeminiExecutor:
             gemini_tools: Tool declarations registered with Gemini.
             dispatch_map: Mapping of function names to callables.
             response_format: Expected JSON response schema format.
-            generation_config: Thinking and temperature generation settings.
+            generation_config: Thinking level and output token generation settings.
             service_tier: Optional Gemini service tier.
             token_weight: Token weight for rate limiter acquisition.
             label: Task category label for telemetry spans.
@@ -1027,8 +1035,14 @@ class GeminiExecutor:
                 )
 
                 if getattr(interaction, "status", None) == "incomplete":
+                    usage_json = _format_usage(getattr(interaction, "usage", None))
+                    thinking_level = generation_config.get("thinking_level", "high")
+                    max_output_tokens = generation_config.get("max_output_tokens", 65536)
                     raise ValueError(
-                        f"Model '{model_id}' returned incomplete interaction on search turn {search_turns}."
+                        f"Model '{model_id}' returned incomplete interaction on search turn {search_turns}: "
+                        f"Gemini tried to produce more than the maximum allowed {max_output_tokens} output tokens "
+                        f"(thinking_level='{thinking_level}'). Reduce the stage 'thinking' level or increase "
+                        f"'maxtokens'. Usage: {usage_json}"
                     )
 
                 steps = getattr(interaction, "steps", []) or []
@@ -1085,6 +1099,8 @@ class GeminiExecutor:
         service_tier: ServiceTier | None = None,
         tools: Sequence[Callable[..., Any] | dict[str, Any] | BaseSearchProvider] | None = None,
         processing: VideoProcessingMode = "static",
+        thinking_level: ThinkingLevel = "high",
+        max_output_tokens: int = 65536,
         task_label: str | None = None,
         retry_settings: RetryPolicy | None = None,
         validation_buffer_ms: int = 2000,
@@ -1101,6 +1117,10 @@ class GeminiExecutor:
             service_tier: Optional Gemini service tier.
             tools: Sequence of callable tools, tool dicts, or BaseSearchProvider instances.
             processing: Video processing mode ('auto', 'static', or 'agentic'; ignored for audio-only media).
+            thinking_level: Gemini thinking level ('minimal', 'low', 'medium', 'high', or 'xhigh').
+                Defaults to 'high'.
+            max_output_tokens: Maximum combined output tokens (thinking, tool use, and response text).
+                Defaults to 65536.
             task_label: Optional label for display in turn spans.
             retry_settings: Optional task-specific retry policy overriding default settings.
             validation_buffer_ms: Allowed subtitle timestamp overflow tolerance in milliseconds. Defaults to 2000.
@@ -1154,8 +1174,9 @@ class GeminiExecutor:
             "schema": response_type.model_json_schema(),
         }
         generation_config = {
-            "thinking_level": _resolve_thinking_level(model_id),
+            "thinking_level": thinking_level,
             "thinking_summaries": "auto",
+            "max_output_tokens": max_output_tokens,
         }
         label = task_label.capitalize() if task_label else "Generation"
         max_outer_attempts = effective_retry.validation + 1

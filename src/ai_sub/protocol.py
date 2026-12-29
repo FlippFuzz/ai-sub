@@ -5,9 +5,9 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
-from pydantic import BaseModel, Field, NonNegativeFloat, NonNegativeInt
+from pydantic import BaseModel, Field, NonNegativeFloat, NonNegativeInt, PositiveInt
 
-from ai_sub.config import ModelName, RetryPolicy, ServiceTier, VideoProcessingMode
+from ai_sub.config import ModelName, RetryPolicy, ServiceTier, ThinkingLevel, VideoProcessingMode
 from ai_sub.jobs.job_base import EncodingMode, TaskType
 from ai_sub.jobs.lyrics import LyricsJob
 from ai_sub.jobs.subtitles import DetectedMusicalPerformance, Subtitles, SubtitlesJob
@@ -64,6 +64,14 @@ class TaskClaimResponse(BaseModel):
         default="static",
         description="Video processing mode ('auto', 'static', or 'agentic').",
     )
+    thinking: ThinkingLevel = Field(
+        default="high",
+        description="Gemini thinking level ('minimal', 'low', 'medium', 'high', or 'xhigh').",
+    )
+    max_tokens: PositiveInt = Field(
+        default=65536,
+        description="Maximum combined output tokens (thinking, tool use, and response text).",
+    )
     service_tier: ServiceTier | None = Field(
         default=None,
         description="Optional Google Gemini service tier.",
@@ -104,6 +112,8 @@ class TaskClaimResponse(BaseModel):
             "model_name": self.model,
             "service_tier": self.service_tier,
             "processing": self.processing,
+            "thinking": self.thinking,
+            "max_tokens": self.max_tokens,
             "fps": self.fps,
             "encoding": self.encoding,
             "fallback_tier": self.fallback_tier,

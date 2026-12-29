@@ -39,19 +39,25 @@ Engine settings are shared across standalone (`ai-sub`) and workers (`ai-sub-wor
 
 ### Per-Stage Models (`--ai.{summary,subtitles,lyrics}.*`)
 
-Thinking level is selected automatically per model: `high` for `gemini-3*`, `gemini-4-carbon`, and `gemini-4-argon`, and `xhigh` for all other models (including `gemini-helium`, `gemini-4-hydrogen`, and `gemini-4-neon`). Video `processing` is always passed explicitly on video inputs (`auto`, `static`, or `agentic`) and ignored for audio-only fallback.
+Thinking level and output token cap are passed explicitly per stage with no hardcoded per-model allow-lists or upper token bounds (defaults `"high"` and `65536` work across all supported models; invalid model combinations are rejected by the Gemini API). Note that `maxtokens` caps thinking, tool use, and final response text combined. Video `processing` is always passed explicitly on video inputs (`auto`, `static`, or `agentic`) and ignored for audio-only fallback.
 
-| Argument                           | Environment Variable            | Description                                                        | Default                 |
-| :--------------------------------- | :------------------------------ | :----------------------------------------------------------------- | :---------------------- |
-| `--ai.summary.model <model>`       | `AISUB_AI_SUMMARY_MODEL`        | Gemini model for whole-video summary and knowledge indexing.       | `gemini-3.5-flash-lite` |
-| `--ai.summary.tier <tier>`         | `AISUB_AI_SUMMARY_TIER`         | Google Gemini service tier (`standard`, `flex`, `priority`).       | _None_                  |
-| `--ai.summary.processing <mode>`   | `AISUB_AI_SUMMARY_PROCESSING`   | Video processing mode for summary (`auto`, `static`, `agentic`).   | `"agentic"`             |
-| `--ai.subtitles.model <model>`     | `AISUB_AI_SUBTITLES_MODEL`      | Gemini model for audio-visual subtitle transcription.              | `gemini-helium`         |
-| `--ai.subtitles.tier <tier>`       | `AISUB_AI_SUBTITLES_TIER`       | Google Gemini service tier for subtitle generation.                | _None_                  |
-| `--ai.subtitles.processing <mode>` | `AISUB_AI_SUBTITLES_PROCESSING` | Video processing mode for subtitles (`auto`, `static`, `agentic`). | `"static"`              |
-| `--ai.lyrics.model <model>`        | `AISUB_AI_LYRICS_MODEL`         | Gemini model for musical lyrics refinement.                        | `gemini-3.5-flash-lite` |
-| `--ai.lyrics.tier <tier>`          | `AISUB_AI_LYRICS_TIER`          | Google Gemini service tier for lyrics refinement.                  | _None_                  |
-| `--ai.lyrics.processing <mode>`    | `AISUB_AI_LYRICS_PROCESSING`    | Video processing mode for lyrics (`auto`, `static`, `agentic`).    | `"agentic"`             |
+| Argument                           | Environment Variable            | Description                                                                      | Default                 |
+| :--------------------------------- | :------------------------------ | :------------------------------------------------------------------------------- | :---------------------- |
+| `--ai.summary.model <model>`       | `AISUB_AI_SUMMARY_MODEL`        | Gemini model for whole-video summary and knowledge indexing.                     | `gemini-3.5-flash-lite` |
+| `--ai.summary.tier <tier>`         | `AISUB_AI_SUMMARY_TIER`         | Google Gemini service tier (`standard`, `flex`, `priority`).                     | _None_                  |
+| `--ai.summary.processing <mode>`   | `AISUB_AI_SUMMARY_PROCESSING`   | Video processing mode for summary (`auto`, `static`, `agentic`).                 | `"agentic"`             |
+| `--ai.summary.thinking <level>`    | `AISUB_AI_SUMMARY_THINKING`     | Thinking level for summary (`minimal`, `low`, `medium`, `high`, `xhigh`).        | `"high"`                |
+| `--ai.summary.maxtokens <int>`     | `AISUB_AI_SUMMARY_MAXTOKENS`    | Maximum combined output tokens (thinking, tool use, and response) for summary.   | `65536`                 |
+| `--ai.subtitles.model <model>`     | `AISUB_AI_SUBTITLES_MODEL`      | Gemini model for audio-visual subtitle transcription.                            | `gemini-helium`         |
+| `--ai.subtitles.tier <tier>`       | `AISUB_AI_SUBTITLES_TIER`       | Google Gemini service tier for subtitle generation.                              | _None_                  |
+| `--ai.subtitles.processing <mode>` | `AISUB_AI_SUBTITLES_PROCESSING` | Video processing mode for subtitles (`auto`, `static`, `agentic`).               | `"static"`              |
+| `--ai.subtitles.thinking <level>`  | `AISUB_AI_SUBTITLES_THINKING`   | Thinking level for subtitles (`minimal`, `low`, `medium`, `high`, `xhigh`).      | `"high"`                |
+| `--ai.subtitles.maxtokens <int>`   | `AISUB_AI_SUBTITLES_MAXTOKENS`  | Maximum combined output tokens (thinking, tool use, and response) for subtitles. | `65536`                 |
+| `--ai.lyrics.model <model>`        | `AISUB_AI_LYRICS_MODEL`         | Gemini model for musical lyrics refinement.                                      | `gemini-3.5-flash-lite` |
+| `--ai.lyrics.tier <tier>`          | `AISUB_AI_LYRICS_TIER`          | Google Gemini service tier for lyrics refinement.                                | _None_                  |
+| `--ai.lyrics.processing <mode>`    | `AISUB_AI_LYRICS_PROCESSING`    | Video processing mode for lyrics (`auto`, `static`, `agentic`).                  | `"agentic"`             |
+| `--ai.lyrics.thinking <level>`     | `AISUB_AI_LYRICS_THINKING`      | Thinking level for lyrics (`minimal`, `low`, `medium`, `high`, `xhigh`).         | `"high"`                |
+| `--ai.lyrics.maxtokens <int>`      | `AISUB_AI_LYRICS_MAXTOKENS`     | Maximum combined output tokens (thinking, tool use, and response) for lyrics.    | `65536`                 |
 
 ### Files API Storage Settings (`--ai.storage.*`)
 
